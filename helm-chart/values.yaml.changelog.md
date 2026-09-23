@@ -5,12 +5,28 @@ For changes that require manual steps other than changing values, please check o
 Please follow this convention when adding a new row
 * `<type: NEW|EDIT|DELETE> - *<resource name>*: <details>`
 
+## Upgrading to Renku 2.25.0
+
+Keycloak is now deployed as a `Keycloak` resource reconciled by the
+[Keycloak Operator](https://www.keycloak.org/operator/installation) instead of the `keycloakx`
+subchart.
+
+* DELETE `keycloakx`, the whole section. The chart refuses to render while it is present.
+* NEW `keycloak.install`, replaces `keycloakx.enabled`.
+* NEW `keycloak.extraSpec`, deep merged into the `Keycloak` resource spec.
+* NEW `keycloak.themeImage`, replaces the `theme-provider` init container that used to be spelled
+out in `keycloakx.extraInitContainers`.
+* DELETE `keycloakx.securityContext` and `keycloakx.podSecurityContext`. Keycloak now uses 
+the chart-wide `securityContext`.
+* EDIT `keycloakx.createDemoUser` and `keycloakx.initRealm` move to `keycloak.*`.
+* DELETE `keycloakx.test`, it was only read by the subchart's helm test.
+
 ## Upgrading to Renku 2.24.0
 
 * NEW `global.proxy` to route outgoing HTTP(S) traffic through an HTTP proxy, for clusters that can only reach the internet through one. When `global.proxy.enabled` is `true`, all Renku containers get `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` (upper and lower case), and the proxy settings are passed to the data service for user sessions. `NO_PROXY` is computed from the chart's Services; add extra entries to `global.proxy.noProxy`. Set `global.proxy.networkPolicy.cidr` if the session egress network policy blocks the proxy. While the proxy is enabled, the UI server reaches the gateway through its in-cluster Service instead of the public URL.
 * EDIT `keycloakx.extraEnv` now includes `{{- include "renku.proxy.env.keycloak" . }}`. If you override `keycloakx.extraEnv` in your values, add this line so that the bundled Keycloak uses `global.proxy`.
 
-## Upgrading to Renku 2.22.0
+## Upgrading to Renku 2.23.0
 
 > [!WARNING]
 > You MUST backup the postgres database before upgrading.
