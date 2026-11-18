@@ -1,69 +1,85 @@
+//! The per-connection session timer: refresh on input, warn before the cull, close at it.
+
 use crate::activity::{Activity, REFRESH_WINDOW};
-use crate::data_services::{SessionClient, SessionError};
+use crate::data_services::{SessionClient, SessionDeadline, SessionError};
+use crate::warning::{TimerAction, WARN_LEAD, decide, warning_line};
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-pub(crate) fn spawn_timer<C: SessionClient + 'static>(
+/// The reason sent to the client when the cull takes the connection.
+pub(crate) const DISCONNECT_REASON: &str = "Session paused due to inactivity";
+
+/// Where the warning and the disconnect go. A port so the loop is testable without russh.
+pub(crate) trait SessionAlerts: Send + Sync {
+    fn warn(&self, text: &str) -> impl Future<Output = ()> + Send;
+    fn disconnect(&self, reason: &str) -> impl Future<Output = ()> + Send;
+}
+
+/// Drops the warnings until the proxy wires the shell channels to them.
+pub(crate) struct NoAlerts;
+
+impl SessionAlerts for NoAlerts {
+    async fn warn(&self, _text: &str) {}
+
+    async fn disconnect(&self, _reason: &str) {}
+}
+
+/// Starts the timer for one connection.
+pub(crate) fn spawn_timer<C: SessionClient + 'static, A: SessionAlerts + 'static>(
     client: Arc<C>,
     session: String,
     activity: Arc<Mutex<Activity>>,
     notify: Arc<Notify>,
     alive: Arc<AtomicBool>,
+    alerts: Arc<A>,
 ) {
-    tokio::spawn(run_timer(client, session, activity, notify, alive));
+    tokio::spawn(run_timer(client, session, activity, notify, alive, alerts));
 }
 
-fn next_wake(
-    last_touch: Option<Instant>,
-    idle_at: Option<Instant>,
-    retry_at: Option<Instant>,
-    active: bool,
-) -> Option<Instant> {
-    let mut wake = retry_at;
-    if active {
-        if let Some(touch) = last_touch {
-            let boundary = touch + REFRESH_WINDOW;
-            wake = Some(wake.map_or(boundary, |w| w.min(boundary)));
-        }
-        if let Some(idle) = idle_at {
-            wake = Some(wake.map_or(idle, |w| w.min(idle)));
-        }
-    }
-    wake
-}
-
-pub(crate) async fn run_timer<C: SessionClient>(
+/// One touch per `REFRESH_WINDOW` while input flows; one read per window after it stops,
+/// and one more at the deadline and at the warning, so those two are not window-granular.
+pub(crate) async fn run_timer<C: SessionClient, A: SessionAlerts>(
     client: Arc<C>,
     session: String,
     activity: Arc<Mutex<Activity>>,
     notify: Arc<Notify>,
     alive: Arc<AtomicBool>,
+    alerts: Arc<A>,
 ) {
+    let mut read: Option<(Instant, SessionDeadline)> = None;
+    let mut warned_deadline: Option<Instant> = None;
     let mut last_touch: Option<Instant> = None;
-    let mut read_due = true;
     let mut retry_at: Option<Instant> = None;
-
     loop {
-        if !alive.load(Ordering::Relaxed) {
-            return;
-        }
-
-        let (active, idle_at) = {
+        let (wake_active, idle_at) = {
             let guard = activity.lock().expect("activity mutex poisoned");
             (
                 guard.is_active(REFRESH_WINDOW),
                 guard.idle_at(REFRESH_WINDOW),
             )
         };
+        let wake = next_wake(read.as_ref(), last_touch, idle_at, retry_at, wake_active);
+        let _ = tokio::time::timeout_at(wake, notify.notified()).await;
+        if !alive.load(Ordering::Relaxed) {
+            return;
+        }
         let now = Instant::now();
+        let active = activity
+            .lock()
+            .expect("activity mutex poisoned")
+            .is_active(REFRESH_WINDOW);
 
         if active {
-            read_due = true;
+            // Any input cancels the warning and moves the deadline: forget what we knew.
+            warned_deadline = None;
+            read = None;
             retry_at = None;
-            if !last_touch.is_some_and(|at| now.duration_since(at) < REFRESH_WINDOW) {
+            if last_touch.is_none_or(|at| now.duration_since(at) >= REFRESH_WINDOW) {
                 // Count the attempt, not the success: a failed touch waits for the next window
                 // instead of retrying on the next keystroke.
                 last_touch = Some(now);
@@ -78,7 +94,16 @@ pub(crate) async fn run_timer<C: SessionClient>(
                     }
                 }
             }
-        } else if read_due || retry_at.is_some_and(|at| now >= at) {
+            continue;
+        }
+
+        let stale = read
+            .as_ref()
+            .is_none_or(|(at, _)| now.duration_since(*at) >= REFRESH_WINDOW);
+        if stale
+            || retry_at.is_some_and(|at| now >= at)
+            || remaining(read.as_ref(), now).is_some_and(|left| left <= WARN_LEAD)
+        {
             match client.session_deadline(&session).await {
                 Ok(deadline) => {
                     log::info!(
@@ -86,9 +111,10 @@ pub(crate) async fn run_timer<C: SessionClient>(
                         deadline.remaining,
                         deadline.since_input
                     );
-                    read_due = false;
+                    let alive_now = deadline.alive;
+                    read = Some((Instant::now(), deadline));
                     retry_at = None;
-                    if !deadline.alive {
+                    if !alive_now {
                         return;
                     }
                 }
@@ -103,16 +129,112 @@ pub(crate) async fn run_timer<C: SessionClient>(
             }
         }
 
-        let wake = next_wake(last_touch, idle_at, retry_at, active);
-        match wake {
-            Some(at) => {
-                let _ = tokio::time::timeout_at(at, notify.notified()).await;
+        let deadline = deadline(read.as_ref());
+        let warned = warned_deadline.is_some() && warned_deadline == deadline;
+        match decide(
+            remaining(read.as_ref(), now),
+            since_input(read.as_ref(), now),
+            active,
+            warned,
+        ) {
+            TimerAction::Cancel => {
+                warned_deadline = None;
+                read = None;
             }
-            None => {
-                notify.notified().await;
+            TimerAction::Nothing => {}
+            TimerAction::Warn(left) => {
+                alerts.warn(&warning_line(left)).await;
+                warned_deadline = deadline;
+            }
+            TimerAction::RecheckAndClose => {
+                match client.session_deadline(&session).await {
+                    Ok(deadline) => {
+                        if !alive.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let due = deadline.remaining == Some(Duration::ZERO);
+                        let silent = deadline.since_input.is_none_or(|age| age >= WARN_LEAD);
+                        let inactive = !activity
+                            .lock()
+                            .expect("activity mutex poisoned")
+                            .is_active(REFRESH_WINDOW);
+                        if due && silent && inactive {
+                            alerts.disconnect(DISCONNECT_REASON).await;
+                            return;
+                        }
+                        // A zero that stays open would spin the loop; wait a window instead.
+                        read = if due {
+                            None
+                        } else {
+                            Some((Instant::now(), deadline))
+                        };
+                    }
+                    Err(SessionError::SessionGone) => {
+                        log::info!("Session {session} is gone; stopping the timer");
+                        return;
+                    }
+                    Err(SessionError::Failed(err)) => {
+                        log::warn!("Could not re-read the session deadline for {session}: {err:#}");
+                    }
+                }
             }
         }
     }
+}
+
+/// What a read said, aged by the elapsed monotonic time since it was made.
+fn remaining(read: Option<&(Instant, SessionDeadline)>, now: Instant) -> Option<Duration> {
+    let (at, deadline) = read?;
+    deadline
+        .remaining
+        .map(|left| left.saturating_sub(now.duration_since(*at)))
+}
+
+fn since_input(read: Option<&(Instant, SessionDeadline)>, now: Instant) -> Option<Duration> {
+    let (at, deadline) = read?;
+    deadline
+        .since_input
+        .map(|age| age + now.duration_since(*at))
+}
+
+fn deadline(read: Option<&(Instant, SessionDeadline)>) -> Option<Instant> {
+    let (at, deadline) = read?;
+    deadline.remaining.map(|left| *at + left)
+}
+
+/// The next read or decision point: a window away at most, earlier for the warning and the
+/// deadline so they land on time instead of on the nearest window boundary.
+fn next_wake(
+    read: Option<&(Instant, SessionDeadline)>,
+    last_touch: Option<Instant>,
+    idle_at: Option<Instant>,
+    retry_at: Option<Instant>,
+    active: bool,
+) -> Instant {
+    let now = Instant::now();
+    let mut wake = retry_at.unwrap_or(now + REFRESH_WINDOW);
+    if active {
+        if let Some(touch) = last_touch {
+            wake = wake.min(touch + REFRESH_WINDOW);
+        }
+        if let Some(idle) = idle_at {
+            wake = wake.min(idle);
+        }
+    } else if read.is_none() && retry_at.is_none() {
+        // Startup, or input just stopped: read now instead of a window later.
+        wake = now;
+    }
+    if let Some((at, deadline)) = read
+        && let Some(left) = deadline.remaining
+    {
+        let warn_at = *at + left.saturating_sub(WARN_LEAD);
+        for candidate in [*at + left, warn_at] {
+            if candidate > now && candidate < wake {
+                wake = candidate;
+            }
+        }
+    }
+    wake
 }
 
 #[cfg(test)]
@@ -127,51 +249,8 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::Notify;
     use tokio::task::JoinHandle;
-    use tokio::time::Instant;
 
-    #[test]
-    fn test_next_wake_while_active_is_the_touch_boundary() {
-        let now = Instant::now();
-        assert_eq!(
-            next_wake(Some(now), Some(now + REFRESH_WINDOW), None, true),
-            Some(now + REFRESH_WINDOW)
-        );
-    }
-
-    #[test]
-    fn test_next_wake_wakes_at_the_idle_edge() {
-        let now = Instant::now();
-        let idle_at = now + Duration::from_secs(10);
-        assert_eq!(next_wake(None, Some(idle_at), None, true), Some(idle_at));
-    }
-
-    #[test]
-    fn test_next_wake_is_quiet_when_idle() {
-        assert_eq!(
-            next_wake(None, None, None, false),
-            None,
-            "nothing to do until input arrives"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_continuous_input_touches_each_window() {
-        let timer = Timer::start(FakeClient::new()).await;
-        for _ in 0..30 {
-            timer.wait(Duration::from_secs(30)).await;
-            timer.input().await;
-        }
-        assert!(
-            timer.fake.touches() >= 3,
-            "one touch per five minutes of typing, got {}",
-            timer.fake.touches()
-        );
-        assert!(
-            timer.fake.reads() <= 1,
-            "typing never reads, except the one at connection start, got {}",
-            timer.fake.reads()
-        );
-    }
+    const MIN: Duration = Duration::from_secs(60);
 
     #[derive(Clone, Copy)]
     enum Scripted {
@@ -187,6 +266,8 @@ mod tests {
         reads: AtomicUsize,
         touch_script: Mutex<VecDeque<Scripted>>,
         read_script: Mutex<VecDeque<Scripted>>,
+        /// Exact deadlines the next reads report, in order; drained before `read_script`.
+        read_deadlines: Mutex<VecDeque<SessionDeadline>>,
     }
 
     impl FakeClient {
@@ -200,6 +281,17 @@ mod tests {
 
         fn reads(&self) -> usize {
             self.reads.load(Ordering::Relaxed)
+        }
+
+        fn script_read(&self, remaining: Option<Duration>, since_input: Option<Duration>) {
+            self.read_deadlines
+                .lock()
+                .unwrap()
+                .push_back(SessionDeadline {
+                    remaining,
+                    since_input,
+                    alive: true,
+                });
         }
     }
 
@@ -231,6 +323,9 @@ mod tests {
         ) -> impl Future<Output = SessionResult<SessionDeadline>> + Send {
             async move {
                 self.reads.fetch_add(1, Ordering::Relaxed);
+                if let Some(deadline) = self.read_deadlines.lock().unwrap().pop_front() {
+                    return Ok(deadline);
+                }
                 match self
                     .read_script
                     .lock()
@@ -255,26 +350,65 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct FakeAlerts {
+        warns: Mutex<Vec<String>>,
+        disconnects: Mutex<Vec<String>>,
+    }
+
+    impl FakeAlerts {
+        fn warns(&self) -> Vec<String> {
+            self.warns.lock().unwrap().clone()
+        }
+
+        fn disconnects(&self) -> Vec<String> {
+            self.disconnects.lock().unwrap().clone()
+        }
+    }
+
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "`async fn` in a trait cannot state the `Send` bound the port requires"
+    )]
+    impl SessionAlerts for FakeAlerts {
+        fn warn(&self, text: &str) -> impl Future<Output = ()> + Send {
+            async move {
+                self.warns.lock().unwrap().push(text.to_string());
+            }
+        }
+
+        fn disconnect(&self, reason: &str) -> impl Future<Output = ()> + Send {
+            async move {
+                self.disconnects.lock().unwrap().push(reason.to_string());
+            }
+        }
+    }
+
     struct Timer {
         fake: Arc<FakeClient>,
         activity: Arc<Mutex<Activity>>,
         notify: Arc<Notify>,
         alive: Arc<AtomicBool>,
+        alerts: Arc<FakeAlerts>,
         handle: JoinHandle<()>,
     }
 
     impl Timer {
-        async fn start(fake: Arc<FakeClient>) -> Self {
+        async fn start() -> Self {
+            let fake = FakeClient::new();
             let activity = Arc::new(Mutex::new(Activity::default()));
             let notify = Arc::new(Notify::new());
             let alive = Arc::new(AtomicBool::new(true));
+            let alerts = Arc::new(FakeAlerts::default());
             let handle = tokio::spawn(run_timer(
                 fake.clone(),
                 "s1".to_string(),
                 activity.clone(),
                 notify.clone(),
                 alive.clone(),
+                alerts.clone(),
             ));
+            // Let the loop reach its first wait before any test advances time.
             tokio::task::yield_now().await;
             tokio::task::yield_now().await;
             Timer {
@@ -282,10 +416,13 @@ mod tests {
                 activity,
                 notify,
                 alive,
+                alerts,
                 handle,
             }
         }
 
+        /// Simulates one keystroke: records input, and wakes the loop only when the
+        /// activity window reopens, as production does.
         async fn input(&self) {
             let reopened = {
                 let mut activity = self.activity.lock().unwrap();
@@ -297,11 +434,19 @@ mod tests {
                 self.notify.notify_one();
             }
             tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
         }
 
         async fn wait(&self, duration: Duration) {
-            tokio::time::advance(duration).await;
-            tokio::task::yield_now().await;
+            // Step one second at a time: a timer registered by a woken loop has to be due
+            // at a moment the paused time still passes through.
+            let mut left = duration;
+            while left > Duration::ZERO {
+                let step = left.min(Duration::from_secs(1));
+                tokio::time::advance(step).await;
+                tokio::task::yield_now().await;
+                left -= step;
+            }
             tokio::task::yield_now().await;
         }
 
@@ -312,13 +457,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_input_touches_once_per_window() {
-        let timer = Timer::start(FakeClient::new()).await;
+        let timer = Timer::start().await;
         for _ in 0..10 {
             timer.wait(Duration::from_secs(30)).await;
             timer.input().await;
         }
         assert_eq!(timer.fake.touches(), 1, "10 inputs, one touch");
-        assert_eq!(timer.fake.reads(), 1, "the start read only");
+        assert_eq!(timer.fake.reads(), 1, "only the read at connection start");
 
         for _ in 0..10 {
             timer.wait(Duration::from_secs(30)).await;
@@ -329,70 +474,73 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_output_only_never_touches() {
-        let timer = Timer::start(FakeClient::new()).await;
+        let timer = Timer::start().await;
         timer.wait_window().await;
         assert_eq!(timer.fake.touches(), 0, "output never touches");
-        assert_eq!(timer.fake.reads(), 1, "silence reads the deadline");
+        assert_eq!(timer.fake.reads(), 2, "silence reads at start and at the idle edge");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_a_quiet_connection_reads_once_at_start() {
-        let timer = Timer::start(FakeClient::new()).await;
-        assert_eq!(timer.fake.reads(), 1, "start read happens immediately");
+    async fn test_reads_once_per_window_after_silence() {
+        let timer = Timer::start().await;
+        for _ in 0..3 {
+            timer.wait_window().await;
+        }
+        assert_eq!(timer.fake.reads(), 4, "the start read plus one per window");
         assert_eq!(timer.fake.touches(), 0);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_reads_at_start_and_when_input_stops() {
-        let timer = Timer::start(FakeClient::new()).await;
-        timer.wait(Duration::from_secs(30)).await;
-        timer.input().await;
-        for _ in 0..3 {
-            timer.wait_window().await;
-        }
-        assert_eq!(timer.fake.reads(), 2, "start read and the idle edge");
-        assert_eq!(timer.fake.touches(), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn test_stops_on_not_alive() {
-        let fake = FakeClient::new();
-        fake.read_script
+        let timer = Timer::start().await;
+        timer
+            .fake
+            .read_script
             .lock()
             .unwrap()
             .push_back(Scripted::NotAlive);
-        let timer = Timer::start(fake).await;
-        assert_eq!(timer.fake.reads(), 1);
+        timer.wait_window().await;
+        assert_eq!(timer.fake.reads(), 2);
         assert!(timer.handle.is_finished(), "alive: false stops the loop");
     }
 
     #[tokio::test(start_paused = true)]
     async fn test_stops_on_session_gone() {
-        let fake = FakeClient::new();
-        fake.read_script.lock().unwrap().push_back(Scripted::Gone);
-        let timer = Timer::start(fake).await;
-        assert_eq!(timer.fake.reads(), 1);
+        let timer = Timer::start().await;
+        timer
+            .fake
+            .read_script
+            .lock()
+            .unwrap()
+            .push_back(Scripted::Gone);
+        timer.wait_window().await;
+        assert_eq!(timer.fake.reads(), 2);
         assert!(timer.handle.is_finished(), "a 404 stops the loop");
     }
 
     #[tokio::test(start_paused = true)]
     async fn test_failure_is_logged_and_retried_next_window() {
-        let fake = FakeClient::new();
-        fake.read_script.lock().unwrap().push_back(Scripted::Failed);
-        let timer = Timer::start(fake).await;
-        assert_eq!(timer.fake.reads(), 1, "the start read fails");
+        let timer = Timer::start().await;
+        timer
+            .fake
+            .read_script
+            .lock()
+            .unwrap()
+            .push_back(Scripted::Failed);
+        timer.wait_window().await;
+        assert_eq!(timer.fake.reads(), 2);
         assert!(
             !timer.handle.is_finished(),
             "a failure does not stop the loop"
         );
 
         timer.wait_window().await;
-        assert_eq!(timer.fake.reads(), 2, "the next window retries");
+        assert_eq!(timer.fake.reads(), 3, "the next window retries");
     }
 
     #[tokio::test(start_paused = true)]
     async fn test_touch_failure_is_retried_next_window() {
-        let timer = Timer::start(FakeClient::new()).await;
+        let timer = Timer::start().await;
         timer
             .fake
             .touch_script
@@ -415,16 +563,206 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_exits_when_connection_drops() {
-        let timer = Timer::start(FakeClient::new()).await;
-        let reads_before = timer.fake.reads();
+        let timer = Timer::start().await;
         timer.alive.store(false, Ordering::Relaxed);
         timer.notify.notify_one();
         tokio::task::yield_now().await;
         assert!(timer.handle.is_finished());
+        assert_eq!(timer.fake.reads(), 1, "only the read at connection start");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_warns_once_ten_minutes_before_the_deadline() {
+        let timer = Timer::start().await;
+        timer.fake.script_read(Some(20 * MIN), Some(20 * MIN));
+        timer.fake.script_read(Some(10 * MIN), Some(30 * MIN));
+        timer.fake.script_read(Some(5 * MIN), Some(35 * MIN));
+        timer.fake.script_read(Some(Duration::ZERO), Some(40 * MIN));
+        timer.fake.script_read(Some(Duration::ZERO), Some(40 * MIN));
+
+        timer.wait(10 * MIN).await;
+        let warns = timer.alerts.warns();
+        assert_eq!(warns.len(), 1, "{warns:?} reads={}", timer.fake.reads());
+        assert!(warns[0].contains("10 minutes"), "{}", warns[0]);
+        assert!(
+            timer.alerts.disconnects().is_empty(),
+            "no disconnect before the deadline"
+        );
+
+        timer.wait(5 * MIN).await;
         assert_eq!(
-            timer.fake.reads(),
-            reads_before,
-            "nothing is read after the drop"
+            timer.alerts.warns().len(),
+            1,
+            "the next tick does not warn again"
+        );
+
+        timer.wait(5 * MIN).await;
+        assert_eq!(
+            timer.alerts.disconnects(),
+            vec![DISCONNECT_REASON.to_string()]
+        );
+        assert!(timer.handle.is_finished(), "the loop ends after the close");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_warning_waits_for_the_lead_not_the_window() {
+        let timer = Timer::start().await;
+        timer.fake.script_read(Some(22 * MIN), Some(20 * MIN));
+        timer.fake.script_read(Some(17 * MIN), Some(25 * MIN));
+        timer.fake.script_read(Some(12 * MIN), Some(30 * MIN));
+        timer.fake.script_read(Some(WARN_LEAD), Some(32 * MIN));
+
+        timer.wait(16 * MIN).await;
+        assert!(
+            timer.alerts.warns().is_empty(),
+            "a window boundary does not warn early"
+        );
+
+        timer.wait(2 * MIN).await;
+        let warns = timer.alerts.warns();
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert!(warns[0].contains("10 minutes"), "{}", warns[0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_no_warning_while_another_connection_touched() {
+        let timer = Timer::start().await;
+        timer.fake.script_read(Some(5 * MIN), Some(2 * MIN));
+        timer.fake.script_read(Some(5 * MIN), Some(7 * MIN));
+        timer.fake.script_read(Some(5 * MIN), Some(12 * MIN));
+
+        timer.wait(10 * MIN).await;
+        assert!(
+            timer.alerts.warns().is_empty(),
+            "a recent touch elsewhere suppresses the warning"
+        );
+        assert!(timer.alerts.disconnects().is_empty());
+
+        timer.wait(5 * MIN).await;
+        let warns = timer.alerts.warns();
+        assert_eq!(warns.len(), 1, "it warns once both gates hold: {warns:?}");
+        assert!(warns[0].contains("5 minutes"), "{}", warns[0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_recheck_moves_the_deadline_and_keeps_the_connection() {
+        let timer = Timer::start().await;
+        timer.fake.script_read(Some(Duration::ZERO), Some(40 * MIN));
+        timer.fake.script_read(Some(5 * MIN), Some(40 * MIN));
+        timer.fake.script_read(Some(5 * MIN), Some(40 * MIN));
+
+        timer.wait_window().await;
+        assert!(
+            timer.alerts.disconnects().is_empty(),
+            "a moved deadline keeps the connection"
+        );
+
+        timer.wait_window().await;
+        assert!(timer.alerts.disconnects().is_empty());
+        let warns = timer.alerts.warns();
+        assert_eq!(warns.len(), 1, "the new deadline warns once: {warns:?}");
+        assert!(warns[0].contains("5 minutes"), "{}", warns[0]);
+        assert!(!timer.handle.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_recent_touch_at_the_deadline_prevents_the_disconnect() {
+        let timer = Timer::start().await;
+        timer.fake.script_read(Some(Duration::ZERO), Some(40 * MIN));
+        timer.fake.script_read(Some(10 * MIN), Some(2 * MIN));
+        timer.fake.script_read(Some(10 * MIN), Some(7 * MIN));
+
+        timer.wait(10 * MIN).await;
+        assert!(
+            timer.alerts.disconnects().is_empty(),
+            "a session-wide touch keeps every connection"
+        );
+        assert!(timer.alerts.warns().is_empty(), "and no warning repeats");
+        assert!(!timer.handle.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_failed_recheck_keeps_the_connection() {
+        let timer = Timer::start().await;
+        timer.fake.script_read(Some(Duration::ZERO), Some(40 * MIN));
+        timer
+            .fake
+            .read_script
+            .lock()
+            .unwrap()
+            .push_back(Scripted::Failed);
+
+        timer.wait_window().await;
+        assert!(
+            timer.alerts.disconnects().is_empty(),
+            "a failed re-read leaves the connection open"
+        );
+        assert!(!timer.handle.is_finished());
+
+        timer.wait_window().await;
+        assert_eq!(timer.fake.reads(), 4, "the next window reads again");
+        assert!(!timer.handle.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_input_cancels_the_warning_and_the_close() {
+        let timer = Timer::start().await;
+        timer.fake.script_read(Some(10 * MIN), Some(10 * MIN));
+        timer.fake.script_read(Some(20 * MIN), Some(5 * MIN));
+
+        timer.wait_window().await;
+        assert_eq!(timer.alerts.warns().len(), 1, "the warning fires at T-10");
+
+        timer.wait(2 * MIN).await;
+        timer.input().await;
+        assert_eq!(timer.fake.touches(), 1, "input touches the session");
+
+        timer.wait(13 * MIN).await;
+        assert!(
+            timer.alerts.disconnects().is_empty(),
+            "input cancels the close"
+        );
+        assert_eq!(
+            timer.alerts.warns().len(),
+            1,
+            "and the warning does not repeat"
+        );
+        assert!(!timer.handle.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_no_deadline_never_warns_or_closes() {
+        let timer = Timer::start().await;
+        for _ in 0..3 {
+            timer.fake.script_read(None, None);
+        }
+        for _ in 0..3 {
+            timer.wait_window().await;
+        }
+        assert!(timer.alerts.warns().is_empty());
+        assert!(timer.alerts.disconnects().is_empty());
+        assert!(!timer.handle.is_finished());
+        assert_eq!(timer.fake.reads(), 4, "the start read plus one per window");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_disconnect_happens_once() {
+        let timer = Timer::start().await;
+        timer.fake.script_read(Some(Duration::ZERO), Some(40 * MIN));
+        timer.fake.script_read(Some(Duration::ZERO), Some(40 * MIN));
+
+        timer.wait_window().await;
+        assert_eq!(
+            timer.alerts.disconnects(),
+            vec![DISCONNECT_REASON.to_string()]
+        );
+        assert!(timer.handle.is_finished());
+
+        timer.wait_window().await;
+        assert_eq!(
+            timer.alerts.disconnects().len(),
+            1,
+            "one disconnect per connection"
         );
     }
 }
