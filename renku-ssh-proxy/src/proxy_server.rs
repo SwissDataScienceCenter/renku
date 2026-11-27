@@ -352,8 +352,15 @@ impl server::Handler for ProxyHandler {
         data: &[u8],
         _session: &mut server::Session,
     ) -> Result<()> {
-        self.touch();
-        log::debug!("Sending data... {} bytes", data.len());
+        let reply = crate::activity::is_terminal_reply(data);
+        if !reply {
+            self.touch();
+        }
+        log::debug!(
+            "Sending data... {} bytes, reply={}",
+            data.len(),
+            reply
+        );
         self.forward(&channel, SshMsg::Data(data.to_vec())).await
     }
 
