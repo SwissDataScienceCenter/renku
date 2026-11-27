@@ -353,11 +353,7 @@ impl server::Handler for ProxyHandler {
         _session: &mut server::Session,
     ) -> Result<()> {
         self.touch();
-        log::debug!(
-            "Sending data... {} bytes, escape={}",
-            data.len(),
-            data.first().copied() == Some(0x1b)
-        );
+        log::debug!("Sending data... {} bytes", data.len());
         self.forward(&channel, SshMsg::Data(data.to_vec())).await
     }
 
