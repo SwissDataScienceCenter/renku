@@ -47,8 +47,8 @@ impl client::Handler for TargetHandler {
         server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         match &self.expected_host_key {
-            // compare key data only: the wire key carries no comment and the pinned key may
-            // A certificate authenticates its embedded key, so pinning compares that key.
+            // compare key data only: the key received from the server carries no comment,
+            // the pinned key may carry one, and a certificate authenticates its embedded key.
             Some(pk) => Ok(server_public_key.public_key().key_data() == pk.key_data()),
             None => Ok(false),
         }
