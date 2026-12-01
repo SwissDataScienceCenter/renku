@@ -69,7 +69,8 @@ interface NewProjectProps extends ProjectIdentifier {
 }
 
 function createProjectIfMissing(newProjectProps: NewProjectProps) {
-  const namespace = newProjectProps.namespace ?? Cypress.expose("TEST_USERNAME");
+  const namespace =
+    newProjectProps.namespace ?? Cypress.expose("TEST_USERNAME");
   const slug = encodeURIComponent(`${namespace}/${newProjectProps.name}`);
   cy.request({
     failOnStatusCode: false,

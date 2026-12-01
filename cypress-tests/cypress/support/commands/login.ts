@@ -129,25 +129,26 @@ type RobustLoginProps = {
 };
 
 function robustLogin(renkuVersion: "v1" | "v2", props?: RobustLoginProps) {
-  cy.env(["TEST_PASSWORD"]).then(({TEST_PASSWORD}) => {
-  // Check if we are already logged in
-  cy.request({ failOnStatusCode: false, url: "/api/data/user" }).then(
-    (resp) => {
-      // we are already logged in
-      if (resp.status >= 200 && resp.status < 400) return;
+  cy.env(["TEST_PASSWORD"]).then(({ TEST_PASSWORD }) => {
+    // Check if we are already logged in
+    cy.request({ failOnStatusCode: false, url: "/api/data/user" }).then(
+      (resp) => {
+        // we are already logged in
+        if (resp.status >= 200 && resp.status < 400) return;
 
-      const localProps = {
-        email: Cypress.expose("TEST_EMAIL"),
-        password: TEST_PASSWORD,
-        firstName: Cypress.expose("TEST_FIRST_NAME"),
-        lastName: Cypress.expose("TEST_LAST_NAME"),
-        // any passed-in props should overwrite, so spread props last
-        ...props,
-      };
+        const localProps = {
+          email: Cypress.expose("TEST_EMAIL"),
+          password: TEST_PASSWORD,
+          firstName: Cypress.expose("TEST_FIRST_NAME"),
+          lastName: Cypress.expose("TEST_LAST_NAME"),
+          // any passed-in props should overwrite, so spread props last
+          ...props,
+        };
 
-      return registerAndVerify(renkuVersion, localProps);
-    },
-  );})
+        return registerAndVerify(renkuVersion, localProps);
+      },
+    );
+  });
 }
 
 export default function registerLoginCommands() {
