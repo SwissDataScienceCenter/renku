@@ -17,7 +17,7 @@ export function generatorProjectName(name: string): string {
 export function fullProjectIdentifier(
   identifier: ProjectIdentifier,
 ): Required<ProjectIdentifier> {
-  return { namespace: Cypress.env("TEST_USERNAME"), ...identifier };
+  return { namespace: Cypress.expose("TEST_USERNAME"), ...identifier };
 }
 
 export function projectUrlFromIdentifier(id: ProjectIdentifier) {
@@ -69,7 +69,7 @@ interface NewProjectProps extends ProjectIdentifier {
 }
 
 function createProjectIfMissing(newProjectProps: NewProjectProps) {
-  const namespace = newProjectProps.namespace ?? Cypress.env("TEST_USERNAME");
+  const namespace = newProjectProps.namespace ?? Cypress.expose("TEST_USERNAME");
   const slug = encodeURIComponent(`${namespace}/${newProjectProps.name}`);
   cy.request({
     failOnStatusCode: false,
