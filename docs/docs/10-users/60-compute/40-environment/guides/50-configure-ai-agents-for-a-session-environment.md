@@ -3,7 +3,7 @@
 You can install coding agents when you [create an environment from
 code](/docs/users/compute/environment/guides/create-environment-with-custom-packages-installed)
 for a session launcher or a job launcher. **Coding agents** are optional.
-   ![image.png](./select-coding-agents.png)
+![image.png](./select-coding-agents.png)
 
 ## Choose which agents to install
 
@@ -33,14 +33,14 @@ Before you use an agent, restrict the launcher to what the task needs:
 2. In the **Secrets** section, click on the button ![Limit agent access button](./limit-agent-access.png)
    and restrict access so that only the secrets this launcher needs are
    available. For example, keep the agent’s own key (e.g. `ANTHROPIC_API_KEY`) if you use one.
-   
+
    ![image.png](./limit-secrets-access.png)
-   
+
 3. In the **Data connectors** section, click on the button ![Limit agent access button](./limit-agent-access.png)
    and restrict access so that only the data connectors this launcher needs are mounted.
 
    ![image.png](./limit-data-connector-access.png)
-   
+
 4. Restart any running session from this launcher so that the change applies.
 
 :::tip

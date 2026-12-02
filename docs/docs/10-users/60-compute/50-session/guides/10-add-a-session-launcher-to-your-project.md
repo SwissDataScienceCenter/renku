@@ -21,11 +21,11 @@ The basic steps for creating a launcher are:
 
 There are three kinds of environments. Pick the first one that fits your needs:
 
-| You want… | Use | Packages persist? |
-|-----------|-----|-------------------|
-| To start right away, without installing anything up front | A [global environment](#global-environment) | No, reinstall them after each restart |
+| You want…                                                           | Use                                                            | Packages persist?                     |
+| ------------------------------------------------------------------- | -------------------------------------------------------------- | ------------------------------------- |
+| To start right away, without installing anything up front           | A [global environment](#global-environment)                    | No, reinstall them after each restart |
 | Your packages pre-installed for you and everyone using the launcher | An [environment built from code](#environment-built-from-code) | Yes, they are part of the environment |
-| Full control, or a language other than Python or R | [Your own Docker image](#your-own-docker-image) | Yes, they are part of the image |
+| Full control, or a language other than Python or R                  | [Your own Docker image](#your-own-docker-image)                | Yes, they are part of the image       |
 
 ### Global environment
 
