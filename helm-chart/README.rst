@@ -92,7 +92,8 @@ connect to its read-write service, ``<release>-pg-rw``, instead of ``<release>-p
 
 The ``postgresql`` section stays, but only as a migration source: renku never connects to it again.
 Keep ``postgresql.enabled: true`` for as long as you need the old data reachable, so that nothing is
-deleted while you move it. It is removed entirely in the next version, so do not stay here.
+deleted while you move it. It is removed entirely in the next version, so migrate migrate any services
+that use it before proceeding.
 
 Data migration
 +++++++++++++++
