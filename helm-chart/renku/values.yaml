@@ -28,7 +28,7 @@ mcpServer:
     keycloakIssuer: ""
   image:
     repository: renku/mcp-server
-    tag: "2.21.6-3.f780f23.git.2668.h3edf36d78"
+    tag: "2.21.6-3.f780f23.git.2671.hd4532a947"
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
