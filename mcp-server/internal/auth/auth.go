@@ -48,6 +48,10 @@ type Config struct {
 	AuthorizedParty string
 	// ResourceURL is the public URL of the MCP endpoint, e.g. https://renku.example.org/mcp.
 	ResourceURL string
+	// Scopes are advertised as scopes_supported in the protected resource metadata, which MCP
+	// clients request when authorizing. They must be default or optional client scopes of the
+	// Keycloak client, or Keycloak rejects the authorization request. They are not enforced.
+	Scopes []string
 }
 
 // redacted replaces an access token wherever it would be printed.
@@ -217,6 +221,7 @@ func (a *Authenticator) MetadataHandler() http.Handler {
 	return sdkauth.ProtectedResourceMetadataHandler(&oauthex.ProtectedResourceMetadata{
 		Resource:               a.cfg.ResourceURL,
 		AuthorizationServers:   []string{a.cfg.Issuer},
+		ScopesSupported:        a.cfg.Scopes,
 		BearerMethodsSupported: []string{"header"},
 		ResourceName:           "Renku",
 	})

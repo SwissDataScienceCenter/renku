@@ -60,6 +60,8 @@ spec:
               value: renku-mcp
             - name: MCP_RESOURCE_URL
               value: {{ printf "%s/mcp" (include "renku.baseUrl" .) | quote }}
+            - name: MCP_SCOPES
+              value: {{ join " " .Values.mcpServer.oauth.scopes | quote }}
             - name: MCP_TOOL_CALL_RATE_LIMIT_ENABLED
               value: {{ .Values.mcpServer.rateLimit.enabled | quote }}
             - name: MCP_TOOL_CALLS_PER_MINUTE

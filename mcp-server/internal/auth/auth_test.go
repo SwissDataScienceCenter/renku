@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -80,6 +81,7 @@ func newTestAuthenticator(t *testing.T, kc *testKeycloak) *Authenticator {
 		Audience:        "renku",
 		AuthorizedParty: "renku-mcp",
 		ResourceURL:     testResource,
+		Scopes:          []string{"openid", "profile"},
 	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
@@ -224,12 +226,16 @@ func TestMetadata(t *testing.T) {
 	var metadata struct {
 		Resource             string   `json:"resource"`
 		AuthorizationServers []string `json:"authorization_servers"`
+		ScopesSupported      []string `json:"scopes_supported"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &metadata); err != nil {
 		t.Fatal(err)
 	}
 	if metadata.Resource != testResource || len(metadata.AuthorizationServers) != 1 || metadata.AuthorizationServers[0] != testIssuer {
 		t.Errorf("unexpected metadata: %s", rec.Body.String())
+	}
+	if !slices.Equal(metadata.ScopesSupported, []string{"openid", "profile"}) {
+		t.Errorf("scopes_supported = %v, want [openid profile]", metadata.ScopesSupported)
 	}
 }
 

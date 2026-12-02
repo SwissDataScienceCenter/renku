@@ -1526,6 +1526,13 @@ mcpServer:
     ## Where the signing keys of the realm are fetched from, defaults to the public
     ## Keycloak certs endpoint of the realm. Set it to fetch them in the cluster.
     jwksUrl: ""
+    ## Scopes advertised to MCP clients in the protected resource metadata (scopes_supported),
+    ## which they request when logging in. Each must be a default or optional client scope of
+    ## the renku-mcp Keycloak client, otherwise Keycloak rejects the login with invalid_scope.
+    scopes:
+      - openid
+      - profile
+      - email
     ## Redirect URIs of the MCP clients allowed to log in with the renku-mcp Keycloak client:
     ## Claude.ai, and Claude Code, Codex and pi on the callback port 8484 of the user docs.
     redirectUris:
