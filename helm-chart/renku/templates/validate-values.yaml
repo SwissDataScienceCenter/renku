@@ -31,7 +31,7 @@ Postgres instance checks.
 {{- end }}
 
 {{- if hasKey $cnpg "autoMigration" }}
-  {{- fail "cnpg.autoMigration imported the databases from the bitnami instance, which the chart no longer deploys. Remove it from your values." }}
+  {{- fail "cnpg.autoMigration is set but this chart cannot provide auto-migration, you need to migrate the data yourself and remove this from your values file." }}
 {{- end }}
 
 {{- if and $ext.enabled $cnpg.install }}
