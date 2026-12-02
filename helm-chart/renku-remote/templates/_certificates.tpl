@@ -8,7 +8,7 @@ configured customCAs, and writes the result to an emptyDir the main container mo
 - name: init-certificates
   image: "{{ .Values.certificates.image.repository }}:{{ .Values.certificates.image.tag }}"
   securityContext:
-    {{- toYaml .Values.securityContext | nindent 4 }}
+    {{- toYaml .Values.sshProxy.securityContext | nindent 4 }}
   volumeMounts:
     - name: etc-ssl-certs
       mountPath: /etc/ssl/certs/
