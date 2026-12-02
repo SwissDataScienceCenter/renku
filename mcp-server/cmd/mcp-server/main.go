@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -102,6 +103,8 @@ func runHTTP(ctx context.Context, logger *slog.Logger, s *mcp.Server) error {
 		Audience:        envOr("MCP_AUDIENCE", "renku"),
 		AuthorizedParty: envOr("MCP_AUTHORIZED_PARTY", "renku-mcp"),
 		ResourceURL:     os.Getenv("MCP_RESOURCE_URL"),
+		// Space separated, like the OAuth scope parameter.
+		Scopes: strings.Fields(os.Getenv("MCP_SCOPES")),
 	}, logger)
 	if err != nil {
 		return fmt.Errorf("configuring authentication (KEYCLOAK_ISSUER, MCP_RESOURCE_URL): %w", err)

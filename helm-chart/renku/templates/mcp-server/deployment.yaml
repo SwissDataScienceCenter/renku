@@ -59,6 +59,8 @@ spec:
               value: {{ .Values.mcpServer.oauth.authorizedParty | quote }}
             - name: MCP_RESOURCE_URL
               value: {{ printf "%s/mcp" (include "mcpServer.baseUrl" .) | quote }}
+            - name: MCP_SCOPES
+              value: {{ join " " .Values.mcpServer.oauth.scopes | quote }}
             - name: MCP_TOOL_CALL_RATE_LIMIT_ENABLED
               value: {{ .Values.mcpServer.rateLimit.enabled | quote }}
             - name: MCP_TOOL_CALLS_PER_MINUTE

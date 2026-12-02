@@ -53,6 +53,21 @@ mcpServer:
     ## remote deployment has mcpServer.enabled.
     audience: renku-mcp
     authorizedParty: renku-mcp
+    ## Scopes advertised to MCP clients in the protected resource metadata (scopes_supported),
+    ## which they request when logging in. Each must be a default or optional client scope of
+    ## the renku-mcp Keycloak client, otherwise Keycloak rejects the login with invalid_scope.
+    scopes:
+      - openid
+      - profile
+      - email
+    ## Redirect URIs of the MCP clients allowed to log in with the renku-mcp Keycloak client:
+    ## Claude.ai, and Claude Code, Codex and pi on the callback port 8484 of the user docs.
+    redirectUris:
+      - https://claude.ai/api/mcp/auth_callback
+      - http://localhost:8484
+      - http://localhost:8484/callback
+      - http://127.0.0.1:8484
+      - http://127.0.0.1:8484/callback
   ingress:
     ## Annotations added to those of `ingress.annotations` on the MCP server ingress.
     ## Tool calls that wait return after 50 s, so the proxy read timeout must be longer.
