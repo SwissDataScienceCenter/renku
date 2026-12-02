@@ -159,7 +159,7 @@ export function createSessionSecretSlot(
 
 /** Get the Kubernetes namespace for sessions. */
 export function getK8sNamespace(url: string): string {
-  const envNamespace = Cypress.env("RENKU_NAMESPACE");
+  const envNamespace = Cypress.expose("RENKU_NAMESPACE");
   if (envNamespace) {
     return envNamespace;
   }
