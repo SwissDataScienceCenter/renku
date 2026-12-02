@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub struct Client {
-    base_url: UrlType,
-    data_services_url: UrlType,
+    secret_storage_service_url: Url,
+    data_services_url: Url,
     client: reqwest::Client,
     token_provider: Arc<TokenProvider>,
 }
@@ -69,12 +69,6 @@ fn remaining_from(
     })
 }
 
-#[derive(Clone, Debug)]
-enum UrlType {
-    Base(Url),
-    Pattern(String),
-}
-
 #[derive(serde::Serialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 struct SessionAuthorizeRequest {
@@ -116,42 +110,31 @@ pub struct AuthResult {
 
 impl Client {
     pub fn new(
-        base_url: &str,
+        secret_storage_service_url: &str,
         data_services_url: &str,
         token_provider: Arc<TokenProvider>,
         timeout: &Duration,
     ) -> Result<Client> {
-        let uri = if base_url.contains("{session_name}") {
-            UrlType::Pattern(base_url.to_string())
-        } else {
-            UrlType::Base(Url::parse(base_url)?)
-        };
-        let data_services_uri = if data_services_url.contains("{session_name}") {
-            UrlType::Pattern(data_services_url.to_string())
-        } else {
-            UrlType::Base(Url::parse(data_services_url)?)
-        };
+        let secret_storage_service_url = Url::parse(secret_storage_service_url)?;
+        let data_services_url = Url::parse(data_services_url)?;
         let client = reqwest::Client::builder().timeout(*timeout).build()?;
         Ok(Client {
-            base_url: uri,
-            data_services_url: data_services_uri,
+            secret_storage_service_url,
+            data_services_url,
             client,
             token_provider,
         })
     }
 
     fn make_authorize_url(&self, session_name: &str) -> Result<Url> {
-        match &self.base_url {
-            UrlType::Base(url) => extend_url(url, &[session_name, "authorize"]),
-            UrlType::Pattern(pat) => Ok(Url::parse(&pat.replace("{session_name}", session_name))?),
-        }
+        extend_url(
+            &self.secret_storage_service_url,
+            &[session_name, "authorize"],
+        )
     }
 
     fn make_interaction_url(&self, session_name: &str) -> Result<Url> {
-        match &self.data_services_url {
-            UrlType::Base(url) => extend_url(url, &["session", session_name]),
-            UrlType::Pattern(pat) => Ok(Url::parse(&pat.replace("{session_name}", session_name))?),
-        }
+        extend_url(&self.data_services_url, &["session", session_name])
     }
 
     pub async fn authorize_session(
@@ -178,7 +161,7 @@ impl Client {
             log::debug!("Failed to authorize public key: {}", payload.public_key);
             log::info!(
                 "Call to {:?} denied access to session {session_name}: {}",
-                self.base_url,
+                self.secret_storage_service_url,
                 resp.status()
             );
         }
