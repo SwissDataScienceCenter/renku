@@ -27,7 +27,7 @@ Postgres instance checks.
 {{- $ext := .Values.global.externalServices.postgresql -}}
 
 {{- if hasKey .Values "postgresql" }}
-  {{- fail "The bundled bitnami `postgresql` subchart has been removed. Move the data off it before upgrading (see helm-chart/utils/postgres_migrations/bitnami-to-cnpg.md), then delete the `postgresql` section from your values. Upgrading deletes its StatefulSet, Service and admin secret; its PersistentVolumeClaim is kept." }}
+  {{- fail "The bundled bitnami `postgresql` subchart has been removed. Migrate the data from it before upgrading (see helm-chart/utils/postgres_migrations/bitnami-to-cnpg.md), then delete the `postgresql` section from your values. Upgrading deletes the bitnami postgresql StatefulSet, Service, admin secret and potentially its volumes along with its data as well." }}
 {{- end }}
 
 {{- if hasKey $cnpg "autoMigration" }}
