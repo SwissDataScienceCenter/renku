@@ -5,6 +5,10 @@ For changes that require manual steps other than changing values, please check o
 Please follow this convention when adding a new row
 * `<type: NEW|EDIT|DELETE> - *<resource name>*: <details>`
 
+## Upgrading to Renku 2.24.0
+
+* NEW `ui.client.robotsTxt`: custom content for `/robots.txt`. Leave empty to use the default content from the UI.
+
 ## Upgrading to Renku 2.22.0
 
 > [!WARNING]
