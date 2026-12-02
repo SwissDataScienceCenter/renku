@@ -1217,7 +1217,7 @@ gateway:
   secretKey:
   image:
     repository: renku/renku-gateway
-    tag: "1.10.6"
+    tag: "1.10.7"
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
