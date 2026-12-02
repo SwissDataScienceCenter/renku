@@ -6,7 +6,7 @@ import {
 import { validateLogin, getRandomString } from "../support/commands/general";
 import { generatorDatasetName } from "../support/commands/datasets";
 
-const username = Cypress.env("TEST_USERNAME");
+const username = Cypress.expose("TEST_USERNAME");
 
 const projectTestConfig = {
   projectAlreadyExists: false,
