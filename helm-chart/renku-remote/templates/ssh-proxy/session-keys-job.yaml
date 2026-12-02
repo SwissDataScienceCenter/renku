@@ -21,13 +21,13 @@ spec:
     spec:
       restartPolicy: Never
       securityContext:
-        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+        {{- toYaml .Values.sessionKeysInit.podSecurityContext | nindent 8 }}
       containers:
         - name: init-ssh-session-keys
           image: "{{ .Values.sessionKeysInit.image.repository }}:{{ .Values.sessionKeysInit.image.tag }}"
           args: [ "remote_session_keys.py" ]
           securityContext:
-            {{- toYaml .Values.securityContext | nindent 12 }}
+            {{- toYaml .Values.sessionKeysInit.securityContext | nindent 12 }}
           env:
             - name: K8S_NAMESPACE
               value: {{ .Release.Namespace }}

@@ -172,18 +172,33 @@ sshProxy:
     sampleRate: 0.1
   replicaCount: 1
   podAnnotations: {}
-  ## Proxy-specific hardening, merged over the global podSecurityContext.
   podSecurityContext:
     seccompProfile:
       type: RuntimeDefault
-  ## Proxy-specific hardening, merged over the global securityContext.
+  ## Also used for the init-certificates init container.
   securityContext:
+    runAsUser: 1000
+    runAsGroup: 1000
+    runAsNonRoot: true
+    allowPrivilegeEscalation: false
     readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
   resources: {}
   updateStrategy: {}
   nodeSelector: {}
   tolerations: []
-  affinity: {}
+  affinity:
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            labelSelector:
+              matchLabels:
+                app.kubernetes.io/component: ssh-proxy
+            topologyKey: kubernetes.io/hostname
+
 
 ## Image used by the pre-install/pre-upgrade Job that generates the SSH keypairs used between
 ## this cluster's proxy and its sessions (authkey-S, hostkey-S). Only used when sshProxy.enabled.
@@ -192,6 +207,15 @@ sessionKeysInit:
     repository: renku/platform-init
     tag: 1.set.by.chartpress
     pullPolicy: IfNotPresent
+  podSecurityContext: {}
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 1000
+    runAsNonRoot: true
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
 
 ## CA trust for pods in this chart that make outbound HTTPS calls (currently just the
 ## ssh-proxy, reaching the main Renku deployment's public secret-service endpoint over the
@@ -204,15 +228,3 @@ certificates:
   customCAs: []
   # - secret: a-secret-name
   # - configMap: a-configmap-name
-
-## Defaults for pods created directly by this chart (currently just the ssh-proxy Deployment
-## and its session-keys Job). Per-component values above are merged over these.
-podSecurityContext: {}
-securityContext:
-  runAsUser: 1000
-  runAsGroup: 1000
-  runAsNonRoot: true
-  allowPrivilegeEscalation: false
-  capabilities:
-    drop:
-      - ALL
