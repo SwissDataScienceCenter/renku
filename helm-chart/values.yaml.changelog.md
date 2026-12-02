@@ -7,6 +7,13 @@ Please follow this convention when adding a new row
 
 ## Upgrading to Renku 2.25.0
 
+The legacy bitnami `postgresql` subchart is removed. Finish the migration described in
+[Upgrading to Renku 2.23.0](#upgrading-to-renku-2230) while still on that version: this release cannot
+deploy the old instance any more. Failure to properly migrate will result in irrecoverable data loss.
+
+* DELETE `postgresql`, the whole section. The chart refuses to render while it is present.
+* DELETE `cnpg.autoMigration`. It imported from the bitnami instance which is not deployed anymore.
+
 Keycloak is now deployed as a `Keycloak` resource reconciled by the
 [Keycloak Operator](https://www.keycloak.org/operator/installation) instead of the `keycloakx`
 subchart. This will delete keycloak deployed via the subchart and may result in data loss.
@@ -32,12 +39,6 @@ so re-add the proxy variables there if you set it.
 * NEW `global.proxy` to route outgoing HTTP(S) traffic through an HTTP proxy, for clusters that can only reach the internet through one. When `global.proxy.enabled` is `true`, all Renku containers get `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` (upper and lower case), and the proxy settings are passed to the data service for user sessions. `NO_PROXY` is computed from the chart's Services; add extra entries to `global.proxy.noProxy`. Set `global.proxy.networkPolicy.cidr` if the session egress network policy blocks the proxy. While the proxy is enabled, the UI server reaches the gateway through its in-cluster Service instead of the public URL.
 * EDIT `keycloakx.extraEnv` now includes `{{- include "renku.proxy.env.keycloak" . }}`. If you override `keycloakx.extraEnv` in your values, add this line so that the bundled Keycloak uses `global.proxy`.
 
-The legacy bitnami `postgresql` subchart is removed. Finish the migration described in
-[Upgrading to Renku 2.23.0](#upgrading-to-renku-2230) while still on that version: this release cannot
-deploy the old instance any more.
-
-* DELETE `postgresql`, the whole section. The chart refuses to render while it is present.
-* DELETE `cnpg.autoMigration`. It imported from the bitnami instance which is not deployed anymore.
 
 ## Upgrading to Renku 2.23.0
 
