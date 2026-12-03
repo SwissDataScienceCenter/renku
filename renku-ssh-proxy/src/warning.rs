@@ -30,12 +30,12 @@ pub(crate) fn decide(remaining: Option<Duration>, active: bool, warned: bool) ->
     TimerAction::Nothing
 }
 
-/// The one line written to the shell, mirroring the browser's wording.
+/// The warning text written to each shell's stderr, mirroring the browser's wording.
 pub(crate) fn warning_line(remaining: Duration) -> String {
     let minutes = remaining.as_secs().div_ceil(60).max(1);
     let unit = if minutes == 1 { "minute" } else { "minutes" };
     format!(
-        "Your session is inactive and will be paused in {minutes} {unit}. Any input keeps it active."
+        "*** Your session is inactive and will be paused in {minutes} {unit}. Any input keeps it active.\r\n*** Press Ctrl+L to redraw the screen."
     )
 }
 
@@ -87,12 +87,18 @@ mod tests {
     fn test_copy_clamps_and_pluralises() {
         assert_eq!(
             warning_line(Duration::from_secs(30)),
-            "Your session is inactive and will be paused in 1 minute. Any input keeps it active."
+            "*** Your session is inactive and will be paused in 1 minute. Any input keeps it active.\r\n*** Press Ctrl+L to redraw the screen."
         );
-        assert!(
-            warning_line(9 * MIN).contains("9 minutes"),
-            "{}",
-            warning_line(9 * MIN)
+        assert_eq!(
+            warning_line(9 * MIN),
+            "*** Your session is inactive and will be paused in 9 minutes. Any input keeps it active.\r\n*** Press Ctrl+L to redraw the screen."
         );
+    }
+
+    #[test]
+    fn test_copy_has_the_redraw_hint() {
+        let line = warning_line(Duration::from_secs(9 * 60));
+        assert!(line.starts_with("*** Your session is inactive and will be paused in 9 minutes."));
+        assert!(line.contains("Press Ctrl+L to redraw the screen."));
     }
 }

@@ -107,7 +107,13 @@ impl crate::timer::SessionAlerts for ClientAlerts {
         let count = ids.len();
         for id in ids {
             // A channel that closed between the snapshot and the write is not worth failing over.
-            if let Err(err) = self.handle.data(id, format!("\r\n{text}\r\n")).await {
+            // Stderr, not stdout: on a shell started without a pty (`ssh -T`), stdout would feed
+            // the remote command's stdin and run the text.
+            if let Err(err) = self
+                .handle
+                .extended_data(id, 1, format!("\r\n{text}\r\n"))
+                .await
+            {
                 log::warn!("Could not write the idle warning to {id}: {err:?}");
             }
         }
