@@ -6,7 +6,7 @@ pub(crate) const WARN_LEAD: Duration = Duration::from_secs(10 * 60);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TimerAction {
     Nothing,
-    Cancel,
+    Reset,
     Warn(Duration),
     RecheckAndClose,
 }
@@ -14,9 +14,9 @@ pub(crate) enum TimerAction {
 /// The deadline state machine. A fresh `remaining` is the only source of truth: any touch on
 /// the session moves the deadline, so it answers the "is someone active elsewhere" question
 /// without a second, separately rounded source.
-pub(crate) fn decide(remaining: Option<Duration>, active: bool, warned: bool) -> TimerAction {
+pub(crate) fn decide(active: bool, remaining: Option<Duration>) -> TimerAction {
     if active {
-        return TimerAction::Cancel;
+        return TimerAction::Reset;
     }
     let Some(remaining) = remaining else {
         return TimerAction::Nothing;
@@ -24,7 +24,7 @@ pub(crate) fn decide(remaining: Option<Duration>, active: bool, warned: bool) ->
     if remaining.is_zero() {
         return TimerAction::RecheckAndClose;
     }
-    if remaining <= WARN_LEAD && !warned {
+    if remaining <= WARN_LEAD {
         return TimerAction::Warn(remaining);
     }
     TimerAction::Nothing
@@ -47,38 +47,30 @@ mod tests {
     const MIN: Duration = Duration::from_secs(60);
 
     #[test]
-    fn test_active_input_cancels() {
-        assert_eq!(decide(Some(MIN), true, true), TimerAction::Cancel);
+    fn test_active_input_resets() {
+        assert_eq!(decide(true, Some(MIN)), TimerAction::Reset);
     }
 
     #[test]
     fn test_no_deadline_never_acts() {
-        assert_eq!(decide(None, false, false), TimerAction::Nothing);
+        assert_eq!(decide(false, None), TimerAction::Nothing);
     }
 
     #[test]
     fn test_a_touch_elsewhere_moves_the_lead_out_of_reach() {
-        assert_eq!(decide(Some(19 * MIN), false, false), TimerAction::Nothing);
+        assert_eq!(decide(false, Some(19 * MIN)), TimerAction::Nothing);
     }
 
     #[test]
     fn test_warns_only_inside_the_lead() {
-        assert_eq!(decide(Some(11 * MIN), false, false), TimerAction::Nothing);
-        assert_eq!(
-            decide(Some(10 * MIN), false, false),
-            TimerAction::Warn(10 * MIN)
-        );
-    }
-
-    #[test]
-    fn test_warns_once() {
-        assert_eq!(decide(Some(9 * MIN), false, true), TimerAction::Nothing);
+        assert_eq!(decide(false, Some(11 * MIN)), TimerAction::Nothing);
+        assert_eq!(decide(false, Some(10 * MIN)), TimerAction::Warn(10 * MIN));
     }
 
     #[test]
     fn test_zero_deadline_rechecks() {
         assert_eq!(
-            decide(Some(Duration::ZERO), false, true),
+            decide(false, Some(Duration::ZERO)),
             TimerAction::RecheckAndClose
         );
     }
