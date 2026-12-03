@@ -462,7 +462,11 @@ mod tests {
         let timer = Timer::start().await;
         timer.wait_window().await;
         assert_eq!(timer.fake.touches(), 0, "output never touches");
-        assert_eq!(timer.fake.reads(), 2, "silence reads at start and at the idle edge");
+        assert_eq!(
+            timer.fake.reads(),
+            2,
+            "silence reads at start and at the idle edge"
+        );
     }
 
     #[tokio::test(start_paused = true)]
