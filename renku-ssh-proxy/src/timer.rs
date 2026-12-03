@@ -209,7 +209,7 @@ mod tests {
 
         /// Simulates one keystroke: records input and wakes the loop.
         async fn input(&self) {
-            self.activity.lock().unwrap().touch(REFRESH_WINDOW);
+            self.activity.lock().unwrap().touch();
             self.notify.notify_one();
             tokio::task::yield_now().await;
             tokio::task::yield_now().await;
