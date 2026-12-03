@@ -19,7 +19,6 @@ pub(crate) fn spawn_timer<C: SessionClient + 'static>(
     tokio::spawn(run_timer(client, session, activity, notify, alive));
 }
 
-/// Schedules the next wake: retry takes priority, then active refresh and idle edge.
 fn next_wake(
     last_touch: Option<Instant>,
     idle_at: Option<Instant>,
@@ -39,7 +38,7 @@ fn next_wake(
     wake
 }
 
-/// One touch per `REFRESH_WINDOW` while input flows; one read when input stops.
+/// Keeps the session alive while input flows and reads the deadline at startup and when input stops.
 pub(crate) async fn run_timer<C: SessionClient>(
     client: Arc<C>,
     session: String,
