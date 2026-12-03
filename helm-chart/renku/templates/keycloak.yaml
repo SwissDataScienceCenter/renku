@@ -1,5 +1,6 @@
 {{/* Default spec of the Keycloak resource.
-keycloak.extraSpec values deep merged into the yaml defined here. */}}
+keycloak.extraSpec values deep merged into the yaml defined here.
+By default, updating the operator updates all Keycloak CRs the operator watches.*/}}
 {{- define "keycloak.spec" -}}
 db:
   vendor: postgres
