@@ -8,7 +8,7 @@
 > Read the running version with:
 > `kubectl -n $NS get sts $REL-keycloakx -o jsonpath='{.spec.template.spec.containers[0].image}'`
 
-Keycloak stores its data in Postgres, this migration only affects the pods deployment. Plan for
+Keycloak stores its data in Postgres, this migration only affects the Keycloak pod. Plan for
 an outage during the migration.
 
 ```bash
