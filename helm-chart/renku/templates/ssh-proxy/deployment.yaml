@@ -83,13 +83,7 @@ spec:
             - name: RENKU_SSH_PROXY_DATA_SERVICES_URL
               value: {{ printf "http://%s-data-service/api/data" (include "renku.fullname" .) | quote }}
             - name: RENKU_SSH_PROXY_KEYCLOAK_URL
-              {{- if .Values.keycloakx.enabled }}
-              # The in-cluster service: the proxy's egress policy only reaches the
-              # keycloakx pods, and the public URL would hairpin through the ingress.
-              value: {{ printf "http://%s-http/auth/" (include "keycloak.fullname" .) | quote }}
-              {{- else }}
               value: {{ include "renku.keycloakUrl" . | quote }}
-              {{- end }}
             - name: RENKU_SSH_PROXY_KEYCLOAK_REALM
               value: {{ include "renku.keycloak.realm" . | quote }}
             - name: RENKU_SSH_PROXY_KEYCLOAK_CLIENT_ID

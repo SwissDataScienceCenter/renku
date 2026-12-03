@@ -190,8 +190,9 @@ networkPolicies:
   ## List of namespaces that should be allowed all ingress to all services
   allowAllIngressFromNamespaces: []
   sshProxy:
-    ## Egress rules for the SSH proxy. The proxy additionally reaches Keycloak,
-    ## data-services and sessions (same namespace) via rules hardcoded in the chart.
+    ## Egress rules for the SSH proxy. On top of these it reaches Keycloak on its
+    ## public URL, data-services, the secret service and sessions through rules
+    ## hardcoded in the chart.
     egress:
       - to:
           # DNS resolution
@@ -206,6 +207,25 @@ networkPolicies:
             protocol: UDP
           - port: 53
             protocol: TCP
+      - to:
+          # Allow access to anything outside the cluster: the public Keycloak URL resolves
+          # to the ingress controller and hairpins back in. Link-local is excluded because
+          # this pod is internet-facing and must not reach cloud metadata.
+          - ipBlock:
+              cidr: 0.0.0.0/0
+              except:
+                - 10.0.0.0/8
+                - 172.16.0.0/12
+                - 192.168.0.0/16
+                - 169.254.0.0/16
+      ## Depending on the ingress controller you may need the hairpin rule below, as the
+      ## sessions egress documents. Example for ingress nginx:
+      # - to:
+      #     - namespaceSelector:
+      #         matchLabels:
+      #           kubernetes.io/metadata.name: ingress-nginx
+      ## An external Keycloak on a private address needs its own egress entry, because
+      ## the private ranges are excluded above.
   sessions:
     egress:
       # NOTE: These prevent user sessions from accessing other services running in your cluster.
@@ -1474,7 +1494,7 @@ sshProxy:
   ##    It is also possible that a host key has just been changed.
   openSshHostKey:
   keycloak:
-    ## Secret for the "ssh-proxy" Keycloak client. If empty, a random one is
+    ## The "ssh-proxy" Keycloak client secret. If empty, a random one is
     ## generated on first install and reused on later upgrades.
     ## With an external Keycloak (keycloakx.enabled=false) the init-realm job does
     ## not run: create the "ssh-proxy" client and its realm role by hand.

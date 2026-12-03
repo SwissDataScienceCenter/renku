@@ -6,9 +6,8 @@ from unittest import mock
 
 from utils import OIDCClient, OIDCClientsConfig, OAuthFlow
 
-# Every existing client is required by OIDCClientsConfig.from_env(), and every
-# non-public client needs a secret, so a cleared environment must still carry
-# all six.
+# OIDCClientsConfig.from_env() requires these six pre-existing clients, and each
+# non-public one needs a secret, so a cleared environment must still carry them.
 BASE_ENV = {
     "RENKU_BASE_URL": "https://renku.example",
     "RENKU_KC_CLIENT_ID": "renku",
