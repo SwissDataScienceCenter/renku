@@ -140,6 +140,9 @@ pub(crate) async fn run_timer<C: SessionClient, A: SessionAlerts>(
                         if !alive.load(Ordering::Relaxed) {
                             return;
                         }
+                        if !deadline.alive {
+                            return;
+                        }
                         let due = deadline.remaining == Some(Duration::ZERO);
                         let inactive = !activity
                             .lock()
@@ -730,6 +733,28 @@ mod tests {
         timer.wait_window().await;
         assert_eq!(timer.fake.reads(), 4, "the next window reads again");
         assert!(!timer.handle.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_recheck_stops_on_a_session_that_is_not_alive() {
+        let timer = Timer::start().await;
+        timer.fake.script_read(Some(Duration::ZERO));
+        timer
+            .fake
+            .read_script
+            .lock()
+            .unwrap()
+            .push_back(Scripted::NotAlive);
+
+        timer.wait_window().await;
+        assert!(
+            timer.alerts.disconnects().is_empty(),
+            "a hibernated session is not disconnected"
+        );
+        assert!(
+            timer.handle.is_finished(),
+            "a terminal re-read stops the loop"
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -137,7 +137,7 @@ pub struct ProxyHandler {
     activity_notify: Arc<Notify>,
     alive: Arc<AtomicBool>,
     timer_started: Arc<AtomicBool>,
-    /// Only `shell_request` and `pty_request` record here; a `ChannelId` cannot be built in a test, so this is review-checked.
+    /// Channels that requested a pty or a shell: the only ones that receive the idle warning.
     shell_channels: Arc<Mutex<Vec<ChannelId>>>,
 }
 
