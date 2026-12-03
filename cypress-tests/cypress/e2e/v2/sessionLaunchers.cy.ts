@@ -90,9 +90,13 @@ describe("Session Launchers", () => {
       .type(sessionLauncherName);
     // Explicitly select a resource class: the selector displays the default
     // class, but the form value is not reliably populated with it, and
-    // submitting without a resource class crashes the UI.
+    // submitting without a resource class crashes the UI. Any class will do,
+    // so pick the first enabled one instead of relying on a class name.
     cy.get("#addSessionResourceClass").click();
-    cy.get('[role="option"]').contains("small").filter(":visible").click();
+    cy.get('[role="option"]:not([aria-disabled="true"])')
+      .filter(":visible")
+      .first()
+      .click();
     cy.getDataCy("add-launcher-button").click();
     cy.getDataCy("session-launcher-creation-success").should("be.visible");
     cy.getDataCy("close-cancel-button").click();
@@ -160,9 +164,13 @@ describe("Session Launchers", () => {
       .type(sessionLauncherName);
     // Explicitly select a resource class: the selector displays the default
     // class, but the form value is not reliably populated with it, and
-    // submitting without a resource class crashes the UI.
+    // submitting without a resource class crashes the UI. Any class will do,
+    // so pick the first enabled one instead of relying on a class name.
     cy.get("#addSessionResourceClass").click();
-    cy.get('[role="option"]').contains("small").filter(":visible").click();
+    cy.get('[role="option"]:not([aria-disabled="true"])')
+      .filter(":visible")
+      .first()
+      .click();
     cy.getDataCy("add-launcher-button").click();
     cy.getDataCy("session-launcher-creation-success").should("be.visible");
     cy.getDataCy("close-cancel-button").click();
