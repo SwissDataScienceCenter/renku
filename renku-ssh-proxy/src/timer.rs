@@ -203,10 +203,14 @@ fn next_wake(
     } else if let Some((read_at, deadline)) = last_read {
         if let Some(left) = deadline.remaining {
             let warn_at = *read_at + left.saturating_sub(WARN_LEAD);
-            for candidate in [warn_at, *read_at + left] {
-                if candidate > now {
-                    wake = Some(wake.map_or(candidate, |current| current.min(candidate)));
-                }
+            if warn_at > now {
+                wake = Some(wake.map_or(warn_at, |current| current.min(warn_at)));
+            }
+            let deadline_at = *read_at + left;
+            // A past warning must not repeat; a past deadline needs a close recheck unless
+            // a failed read is backing off.
+            if deadline_at > now || retry_at.is_none() {
+                wake = Some(wake.map_or(deadline_at, |current| current.min(deadline_at)));
             }
         } else {
             let candidate = now + REFRESH_WINDOW;
@@ -332,6 +336,7 @@ mod tests {
     struct FakeAlerts {
         warns: Mutex<Vec<String>>,
         disconnects: Mutex<Vec<String>>,
+        warn_delay: Mutex<Duration>,
     }
 
     impl FakeAlerts {
@@ -351,6 +356,10 @@ mod tests {
     impl SessionAlerts for FakeAlerts {
         fn warn(&self, text: &str) -> impl Future<Output = ()> + Send {
             async move {
+                let delay = *self.warn_delay.lock().unwrap();
+                if !delay.is_zero() {
+                    tokio::time::advance(delay).await;
+                }
                 self.warns.lock().unwrap().push(text.to_string());
             }
         }
@@ -599,6 +608,25 @@ mod tests {
         assert!(timer.alerts.disconnects().is_empty());
 
         timer.wait(5 * MIN).await;
+        assert_eq!(
+            timer.alerts.disconnects(),
+            vec![DISCONNECT_REASON.to_string()]
+        );
+        assert!(timer.handle.is_finished(), "the loop ends after the close");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_closes_when_warning_delivery_finishes_after_the_deadline() {
+        let timer = Timer::start().await;
+        timer.fake.script_read(Some(20 * MIN));
+        timer.fake.script_read(Some(WARN_LEAD));
+        timer.fake.script_read(Some(Duration::ZERO));
+        timer.fake.script_read(Some(Duration::ZERO));
+        *timer.alerts.warn_delay.lock().unwrap() = WARN_LEAD + MIN;
+
+        timer.wait(10 * MIN).await;
+        assert_eq!(timer.alerts.warns().len(), 1);
+        assert_eq!(timer.fake.reads(), 4, "the past deadline is re-read");
         assert_eq!(
             timer.alerts.disconnects(),
             vec![DISCONNECT_REASON.to_string()]
