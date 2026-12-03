@@ -30,4 +30,5 @@ export default defineConfig({
   chromeWebSecurity: false,
   viewportWidth: 1280,
   viewportHeight: 960,
+  video: true,
 });
