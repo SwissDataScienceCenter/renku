@@ -34,6 +34,7 @@ impl fmt::Debug for KeycloakSettings {
 
 /// Minimum remaining lifetime before a cached token is refreshed.
 const REFRESH_MARGIN: Duration = Duration::from_secs(30);
+const FETCH_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
 const DEFAULT_EXPIRES_IN: u64 = 60;
 
 struct CachedToken {
@@ -54,7 +55,7 @@ pub struct TokenProvider {
     client_id: String,
     client_secret: String,
     cache: RwLock<Option<CachedToken>>,
-    refresh_lock: Mutex<()>,
+    refresh_lock: Mutex<Option<Instant>>,
 }
 
 impl TokenProvider {
@@ -83,7 +84,7 @@ impl TokenProvider {
             client_id: settings.client_id.clone(),
             client_secret: settings.client_secret.clone(),
             cache: RwLock::new(None),
-            refresh_lock: Mutex::new(()),
+            refresh_lock: Mutex::new(None),
         })
     }
 
@@ -100,14 +101,24 @@ impl TokenProvider {
 
     async fn token_or_refresh(&self, rejected: &str) -> Result<String> {
         // One fetch at a time, so concurrent callers share the first result.
-        let _guard = self.refresh_lock.lock().await;
+        let mut last_failure = self.refresh_lock.lock().await;
         if let Some(cached) = self.cache.read().await.as_ref()
             && cached.access_token != rejected
             && cached.expires_at.saturating_duration_since(Instant::now()) > REFRESH_MARGIN
         {
             return Ok(cached.access_token.clone());
         }
-        let cached = self.fetch().await?;
+        if last_failure.is_some_and(|at| at.elapsed() < FETCH_FAILURE_BACKOFF) {
+            return Err(eyre!("Keycloak token request failed recently; backing off"));
+        }
+        let cached = match self.fetch().await {
+            Ok(cached) => cached,
+            Err(err) => {
+                *last_failure = Some(Instant::now());
+                return Err(err);
+            }
+        };
+        *last_failure = None;
         let token = cached.access_token.clone();
         *self.cache.write().await = Some(cached);
         Ok(token)
@@ -197,6 +208,41 @@ async fn test_concurrent_calls_fetch_one_token() {
     let (a, b) = tokio::join!(provider.token(), provider.token());
     let (a, b) = (a.unwrap(), b.unwrap());
     assert_eq!(a, b);
+}
+
+#[tokio::test]
+async fn test_concurrent_failed_calls_fetch_once() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/realms/test/protocol/openid-connect/token"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let provider = test_provider(&server);
+
+    let (a, b) = tokio::join!(provider.token(), provider.token());
+    assert!(a.is_err());
+    assert!(b.is_err());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_token_fetch_retries_after_failure_backoff() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/realms/test/protocol/openid-connect/token"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let provider = test_provider(&server);
+    assert!(provider.token().await.is_err());
+
+    *provider.refresh_lock.lock().await = Some(Instant::now() - FETCH_FAILURE_BACKOFF);
+    token_mock(300).expect(1).mount(&server).await;
+    assert_eq!(provider.token().await.unwrap(), "abc");
+    assert!(provider.refresh_lock.lock().await.is_none());
 }
 
 #[tokio::test]
