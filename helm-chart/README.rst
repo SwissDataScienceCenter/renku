@@ -57,9 +57,12 @@ For upgrades that require some steps other than modifying the values files to be
 
 Upgrading to 2.XX.0
 *******************
-Keycloak is deployed through the `Keycloak Operator
-<https://www.keycloak.org/operator/installation>`_ from this version on. The operator is cluster
-scoped and is **not** part of this chart, install it before upgrading.
+In this version, Renku retires the bundled Keycloak that came with the Renku Helm chart.
+Going forward, if requested, Renku can deploy the Keycloak custom resource (CR) via the `Keycloak Operator
+<https://www.keycloak.org/operator/installation>`_. 
+The Keycloak operator is **not** part of this chart, if you want to use this option install it before upgrading.
+Alternatively, you can install Keycloak yourself whichever way you want. However in both cases the Keycloak
+version you will deploy has to be the same or newer than what you are currently using in Renku.
 
 Upgrading to 2.23.0
 *************************
