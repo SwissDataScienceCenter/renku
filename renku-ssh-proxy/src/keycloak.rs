@@ -6,7 +6,7 @@ use form_urlencoded::Serializer;
 use reqwest::Url;
 use std::fmt;
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 #[cfg(test)]
 use wiremock::matchers::{body_string_contains, method, path};
@@ -54,6 +54,7 @@ pub struct TokenProvider {
     client_id: String,
     client_secret: String,
     cache: RwLock<Option<CachedToken>>,
+    refresh_lock: Mutex<()>,
 }
 
 impl TokenProvider {
@@ -82,21 +83,30 @@ impl TokenProvider {
             client_id: settings.client_id.clone(),
             client_secret: settings.client_secret.clone(),
             cache: RwLock::new(None),
+            refresh_lock: Mutex::new(()),
         })
     }
 
     /// Returns a valid access token, using the cache when it has enough life left.
     pub async fn token(&self) -> Result<String> {
+        self.token_or_refresh("").await
+    }
+
+    /// Replaces a token the server rejected, reusing a newer token when another
+    /// caller has already fetched one.
+    pub async fn refresh(&self, rejected: &str) -> Result<String> {
+        self.token_or_refresh(rejected).await
+    }
+
+    async fn token_or_refresh(&self, rejected: &str) -> Result<String> {
+        // One fetch at a time, so concurrent callers share the first result.
+        let _guard = self.refresh_lock.lock().await;
         if let Some(cached) = self.cache.read().await.as_ref()
+            && cached.access_token != rejected
             && cached.expires_at.saturating_duration_since(Instant::now()) > REFRESH_MARGIN
         {
             return Ok(cached.access_token.clone());
         }
-        self.refresh().await
-    }
-
-    /// Fetches a new access token and replaces the cached one.
-    pub async fn refresh(&self) -> Result<String> {
         let cached = self.fetch().await?;
         let token = cached.access_token.clone();
         *self.cache.write().await = Some(cached);
@@ -144,14 +154,19 @@ fn test_provider(server: &MockServer) -> TokenProvider {
 }
 
 #[cfg(test)]
-fn token_mock(expires_in: u64) -> Mock {
+fn token_mock_with(expires_in: u64, token: &str) -> Mock {
     Mock::given(method("POST"))
         .and(path("/realms/test/protocol/openid-connect/token"))
         .and(body_string_contains("grant_type=client_credentials"))
         .respond_with(ResponseTemplate::new(200).set_body_raw(
-            format!(r#"{{"access_token":"abc","expires_in":{expires_in}}}"#),
+            format!(r#"{{"access_token":"{token}","expires_in":{expires_in}}}"#),
             "application/json",
         ))
+}
+
+#[cfg(test)]
+fn token_mock(expires_in: u64) -> Mock {
+    token_mock_with(expires_in, "abc")
 }
 
 #[tokio::test]
@@ -172,6 +187,38 @@ async fn test_token_within_refresh_margin_is_refetched() {
     let provider = test_provider(&server);
     assert_eq!(provider.token().await.unwrap(), "abc");
     assert_eq!(provider.token().await.unwrap(), "abc");
+}
+
+#[tokio::test]
+async fn test_concurrent_calls_fetch_one_token() {
+    let server = MockServer::start().await;
+    token_mock(300).expect(1).mount(&server).await;
+    let provider = test_provider(&server);
+    let (a, b) = tokio::join!(provider.token(), provider.token());
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a, b);
+}
+
+#[tokio::test]
+async fn test_concurrent_forced_refresh_fetches_one_token() {
+    let server = MockServer::start().await;
+    // Two mocks with the same matcher: the first must be exhausted after one use,
+    // or it answers both requests and the replacement is never served.
+    token_mock_with(300, "first")
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    token_mock_with(300, "second")
+        .expect(1)
+        .mount(&server)
+        .await;
+    let provider = test_provider(&server);
+    let stale = provider.token().await.unwrap();
+    assert_eq!(stale, "first");
+    let (a, b) = tokio::join!(provider.refresh(&stale), provider.refresh(&stale));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a, b, "both callers get the replacement");
+    assert_ne!(a, stale);
 }
 
 #[tokio::test]
