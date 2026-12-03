@@ -7,6 +7,13 @@ Please follow this convention when adding a new row
 
 ## Upgrading to Renku 2.25.0
 
+The legacy bitnami `postgresql` subchart is removed. Finish the migration described in
+[Upgrading to Renku 2.23.0](#upgrading-to-renku-2230) while still on that version: this release cannot
+deploy the old instance any more. Failure to properly migrate will result in irrecoverable data loss.
+
+* DELETE `postgresql`, the whole section. The chart refuses to render while it is present.
+* DELETE `cnpg.autoMigration`. It imported from the bitnami instance which is not deployed anymore.
+
 Keycloak is now deployed as a `Keycloak` resource reconciled by the
 [Keycloak Operator](https://www.keycloak.org/operator/installation) instead of the `keycloakx`
 subchart. This will delete keycloak deployed via the subchart and may result in data loss.
@@ -23,6 +30,7 @@ the chart-wide `securityContext`.
 * EDIT `global.keycloak.password.value` now also drives realm provisioning on an external
 Keycloak. Set it alongside `global.keycloak.url` and the realm job creates the Renku realm and
 its clients there, on every upgrade. Leave it empty to manage the realm yourself.
+
 
 ## Upgrading to Renku 2.23.0
 
