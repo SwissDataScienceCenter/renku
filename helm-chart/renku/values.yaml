@@ -282,8 +282,8 @@ logging:
 # Keycloak is deployed as a `Keycloak` custom resource, reconciled by the Keycloak
 # Operator. The operator itself is NOT part of this chart, it is installed at cluster-level.
 keycloak:
-  ## Deploy a Keycloak instance. When false, point global.keycloak.url at an
-  ## external Keycloak instead.
+  ## When true, creates the CR that deploys Keycloak if you have the Keycloak Operator.
+  ## When false, point global.keycloak.url at an external Keycloak which you have deployed separately instead.
   install: true
   ## Image providing the Renku login theme. An init container copies it into the
   ## Keycloak pod at startup.
