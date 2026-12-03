@@ -16,7 +16,7 @@ Therefore, for every integration there are 2 steps:
 :::note
 
 You need to be a Renku administrator in order to add integrations. You can assign
-the administrator role by following the steps [here](user-management).
+the administrator role by following the steps [here](/docs/admins/operation/user-management).
 
 :::
 
@@ -170,6 +170,99 @@ images).
 The steps for enterprise GitHub are almost identical to the steps for `GitHub.com`.
 The main difference is that when you register the integration in Renku in the `URL` field you should provide
 the specific URL for your GitHub deployment which is different from `https://github.com`.
+
+### Google
+
+This integration can be used for mounting `drive` data connectors.
+
+#### Create the client in Google
+
+1. Log into the [Cloud Console](https://console.cloud.google.com/).
+2. Select an existing project or create one.
+3. Go to `APIs & Services` -> `Enabled APIs & Services`, then click `+ Enable APIs and services`, search "Drive", pick
+   the `Google Drive API` and make sure that the API is enabled.
+4. Now go to `APIs & Services` -> `OAuth consent screen`. If the consent screen is not configured, click `Configure consent screen`
+   then `Get Started`:
+   1. Enter the application name
+   2. Enter the user support email (you can pick the email account used for the Cloud Console).
+   3. Under `Audience`, pick `External`
+   4. Enter any remaining required details and click `Create`
+5. Configure scopes in `APIs & Services` -> `OAuth consent screen` -> `Data Access` by clicking `Add or remove scopes`:
+   1. Search for `userinfo.email` and select it (full string is `https://www.googleapis.com/auth/userinfo.email`)
+   2. Search for `auth/docs` and select it (full string is `https://www.googleapis.com/auth/docs`)
+   3. Search for `auth/drive` and select it (full string is `https://www.googleapis.com/auth/drive`)
+   4. Search for `auth/drive.metadata.readonly` and select it (full string is `https://www.googleapis.com/auth/drive.metadata.readonly`)
+   5. Make sure to click `Save` to persist the changes
+6. You may need to manually add test users in `APIs & Services` -> `OAuth consent screen` -> `Audience`
+7. Go to `APIs & Services` -> `OAuth consent screen` -> `Clients` and click `Create client`:
+   1. Under `Application type`, pick `Web application`
+   2. Enter a name
+   3. Under `Authorized redirect URIs`, click `+ Add URI` and enter the callback URL: `https://<DOMAIN>/api/data/oauth2/callback`
+      where `<DOMAIN>` is the domain where your RenkuLab instance is deployed
+   4. Click `Create`
+   5. Save the OAuth 2.0 application credentials; this can be done by downloading the JSON configuration file.
+8. Once you have tested the integration, you can go to `APIs & Services` -> `OAuth consent screen` -> `Audience` and click `Publish app`
+   to let users connect
+
+Note: you can also consult the [rclone documentation about Google Drive](https://rclone.org/drive/#making-your-own-client-id).
+
+#### Create the integration in Renku
+
+1. Log into Renku and navigate to the admin panel.
+2. Come up with an identifier for the integration and fill that in the `Id` field.
+   Some people use the domain of the Gitlab deployment as the `Id`.
+3. Select `Google` in the `Kind` field dropdown menu.
+4. You can skip the `Application slug` field and leave it blank.
+5. Use `Google` for then `Display Name` field.
+6. Set the `URL` to `https://google.com`.
+7. Specify the client ID and secret that you received when you created the client in the Google Cloud Console.
+8. Specify the same scopes in the `Scope` field that you requested when you created the client:
+
+```
+https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/docs https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/drive.metadata.readonly
+```
+
+### Zenodo
+
+This integration can be used to publish data from a data connector to Zenodo (see [here](/docs/users/data/guides/export-data-connector-to-zenodo)).
+
+#### Create the client in Zenodo
+
+1. Go to [Zenodo](https://zenodo.org) and log in
+2. Go to `My account` -> `Applications`
+3. In the `Developer application` section, click on `New application`
+4. Give a descriptive name for the application
+5. For the `Website URL` use the URL of your Renku deployment.
+6. The `Redirect URI` is based on the URL of your Renku deployment like `https://<server-name>/api/data/oauth2/callback`. For example, if your Renku deployment is at `https://renkulab.io` then the `Redirect URI` will be `https://renkulab.io/api/data/oauth2/callback`.
+7. Save the client ID and secret that were generated once you created the application. These will be needed in the steps below.
+
+#### Create the integration in Renku
+
+1. Log into Renku and navigate to the admin panel.
+2. Come up with an identifier for the integration and fill that in the `Id` field (eg. `zenodo`).
+3. Select `Zenodo` in the `Kind` field dropdown menu.
+4. You can skip the `Application slug` field and leave it blank.
+5. Use `Zenodo` for the `Display Name` field.
+6. Set the `URL` to `https://zenodo.org`.
+7. Specify the client ID and secret that you received when you created the client in Zenodo.
+8. Specify the following scopes: `deposit:write deposit:actions`
+
+### SciCat
+
+This integration can be used to publish data from a data connector to SciCat. The client in SciCat is configured directly by the admin of the SciCat platform.
+
+#### Create the integration in Renku
+
+1. Log into Renku and navigate to the admin panel.
+2. Come up with an identifier for the integration and fill that in the `Id` field (eg. `scicat`).
+3. Select `SciCat` in the `Kind` field dropdown menu.
+4. You can skip the `Application slug` field and leave it blank.
+5. Use `SciCat` for the `Display Name` field.
+6. Set the `URL` to `https://discovery.psi.ch`.
+7. Check the `Use PKCE` checkbox.
+8. Specify the client ID and secret that you received from the SciCat admin.
+9. Specify the following scopes: `email profile openid`
+10. Set the `OpenID Connect Issuer URL` to `https://kc.psi.ch/realms/awi`
 
 ## Testing Integrations {#testing-integrations}
 

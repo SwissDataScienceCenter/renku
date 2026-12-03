@@ -9,7 +9,7 @@ metadata:
     heritage: {{ .Release.Service }}
 spec:
   replicas: 1
-  strategy: 
+  strategy:
     {{- toYaml .Values.dataService.updateStrategy | nindent 4 }}
   selector:
     matchLabels:
@@ -40,7 +40,7 @@ spec:
             - name: VERSION
               value: {{ .Values.dataService.image.tag | quote }}
             - name: DB_HOST
-              value: {{ template "postgresql.fullname" . }}
+              value: {{ template "renku.pgHost" . }}
             - name: DB_USER
               value: {{ .Values.global.db.common.username }}
             - name: DB_PASSWORD
@@ -52,6 +52,10 @@ spec:
               value: {{ .Release.Namespace | quote }}
             - name: POSTHOG_ENABLED
               value: {{ .Values.posthog.enabled | quote }}
+            - name: LOG_FORMAT_STYLE
+              value: {{ .Values.logging.logFormatStyle | quote }}
+            - name: APPS_ENABLED
+              value: {{ .Values.apps.enabled | quote }}
             - name: IMAGE_BUILDERS_ENABLED
               value: {{ .Values.dataService.imageBuilders.enabled | quote }}
             - name: KUBERNETES_NAMESPACE
@@ -67,6 +71,15 @@ spec:
               value: {{ .Values.dataService.k8sWatcher.sentry.environment | quote }}
             - name: SENTRY_SAMPLE_RATE
               value: {{ .Values.dataService.k8sWatcher.sentry.sampleRate | quote }}
+            - name: AUTHZ_DB_HOST
+              value: {{ include "renku.fullname" . }}-authz
+            - name: AUTHZ_DB_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ template "renku.fullname" . }}-authz
+                  key: SPICEDB_GRPC_PRESHARED_KEY
+            - name: AUTHZ_DB_GRPC_PORT
+              value: "50051"
             {{- if .Values.dataService.remoteClustersKubeconfigSecretName }}
             - name: K8S_CONFIGS_ROOT
               value: "/secrets/kube_configs"

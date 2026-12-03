@@ -2,9 +2,7 @@ version: 2
 updates:
   - package-ecosystem: "pip"
     directories:
-      - "docs-legacy/"
       - "scripts/init-realm"
-      - "acceptance-tests/"
       - "global-images/**"
     schedule:
       interval: "weekly"
@@ -30,3 +28,24 @@ updates:
     directory: "docs/"
     schedule:
       interval: "weekly"
+    groups:
+      docusaurus:
+        patterns:
+          - "@docusaurus/*"
+      react:
+        patterns:
+          - "react"
+          - "react-*"
+      other:
+        patterns:
+          - "*"
+  - package-ecosystem: "cargo"
+    directory: "/renku-ssh-proxy"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      cargo:
+        patterns:
+          - "*"
+

@@ -1,6 +1,3 @@
-{{- if hasKey .Values "keycloak" -}}
-{{- fail "Values to configure Keycloak should be under `keycloakx`." -}}
-{{- end -}}
 {{- if .Values.keycloakx.enabled }}
 apiVersion: batch/v1
 kind: Job
@@ -81,11 +78,6 @@ spec:
               value: "authorization_code"
             - name: CLI_KC_CLIENT_ID
               value: renku-cli
-            - name: CLI_KC_CLIENT_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ cat (include "renku.fullname" .) "-gateway" | nospace }}
-                  key: cliClientSecret
             - name: CLI_KC_CLIENT_PUBLIC
               value: "true"
             - name: CLI_KC_CLIENT_ATTRIBUTES
@@ -114,6 +106,10 @@ spec:
               value: "false"
             - name: NOTEBOOKS_KC_CLIENT_OAUTH_FLOW
               value: "authorization_code"
+            - name: NOTEBOOKS_KC_CLIENT_EXTRA_REDIRECT_URIS
+              value: {{ .Values.notebooks.oidc.extraRedirectUris | quote }}
+            - name: NOTEBOOKS_KC_CLIENT_EXTRA_WEB_ORIGINS
+              value: {{ .Values.notebooks.oidc.extraWebOrigins | quote }}
             - name: SWAGGER_KC_CLIENT_ID
               value: swagger
             - name: SWAGGER_KC_CLIENT_PUBLIC

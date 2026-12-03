@@ -9,6 +9,14 @@ authz:
     requests:
       cpu: 50m
       memory: 75Mi
+cnpg:
+  extraSpec:
+    enablePDB: false
+    resources:
+      limits:
+        memory: 300Mi
+      requests:
+        memory: 300Mi
 dataService:
   dataTasks:
     resources:
@@ -31,22 +39,12 @@ dataService:
       cpu: 50m
       memory: 750Mi
   replicaCount: 1
-enableInternalGitlab: false
 enableV1Services: false
 gateway:
   replicaCount: 1
-gitlab:
-  enabled: false
 global:
   anonymousSessions:
     enabled: true
-  gateway:
-    gitlabClientId: <gitlabClientId>
-    gitlabClientSecret: <gitlabClientSecret>
-  gitlab:
-    registry:
-      host: <gitlab-registry-FQDN>
-    url: <gitlab-url>
   renku:
     domain: <deployment-FQDN>
   useHTTPS: true
@@ -56,7 +54,6 @@ global:
     sentinel:
       enabled: false
 ingress:
-  className: webapprouting.kubernetes.azure.com
   enabled: true
   hosts:
     - <deployment-FQDN>
@@ -70,41 +67,14 @@ keycloakx:
       memory: 600Mi
     limits:
       memory: 600Mi
-notebooks:
-  oidc:
-    allowUnverifiedEmail: true
-  sessionAffinity:
-    nodeAffinity:
-      requiredDuringSchedulingIgnoredDuringExecution:
-        nodeSelectorTerms:
-          - matchExpressions:
-              - key: renku.io/node-purpose
-                operator: In
-                values:
-                  - user
-  sessionIngress:
-    className: webapprouting.kubernetes.azure.com
-  sessionTolerations:
-    - effect: NoSchedule
-      key: renku.io/dedicated
-      operator: Equal
-      value: user
-postgresql:
-  primary:
-    resources:
-      limits:
-        memory: 300Mi
-      requests:
-        memory: 300Mi
-  # Use Bitnami's PostgreSQL image from Renkulab Harbor registry
-  image:
-    registry: harbor.renkulab.io
-    repository: bitnami-mirror/postgresql
 redis:
   architecture: standalone
   master:
     persistence:
       enabled: false
+    pdb:
+      # CI deployments don't need a PodDisruptionBudget for redis, we don't care if it gets restarted
+      create: false
   metrics:
     # Use the bitnami metrics image from the Renkulab Harbor registry
     image:
@@ -142,10 +112,10 @@ ui:
   client:
     resources:
       limits:
-        memory: 150Mi
+        memory: 300Mi
       requests:
         cpu: 10m
-        memory: 150Mi
+        memory: 300Mi
   server:
     resources:
       limits:

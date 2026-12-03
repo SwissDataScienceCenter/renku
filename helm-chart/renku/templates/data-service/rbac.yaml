@@ -17,6 +17,16 @@ rules:
       - services
       - endpoints
       - secrets
+      - persistentvolumeclaims
+      - configmaps
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - batch
+    resources:
+      - jobs
     verbs:
       - get
       - list
@@ -41,6 +51,17 @@ rules:
       - ""
     resources:
       - secrets
+      - persistentvolumeclaims
+      - configmaps
+    verbs:
+      - create
+      - update
+      - delete
+      - patch
+  - apiGroups:
+      - batch
+    resources:
+      - jobs
     verbs:
       - create
       - update
@@ -71,6 +92,17 @@ rules:
       - list
       - get
       - watch
+  {{- end }}
+  {{- if .Values.apps.enabled }}
+  - apiGroups:
+      - serving.knative.dev
+    resources:
+      - services
+    verbs:
+      - create
+      - get
+      - list
+      - delete
   {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

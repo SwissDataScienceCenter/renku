@@ -14,6 +14,7 @@ global:
   # secretServicePrivateKey: ... RSA Private Key in PKCS8 PEM format (`ssh-keygen -m PKCS8 -t rsa -b 4096`)
   # secretServicePreviousPrivateKey: ... Previous Private key in PEM format, only set this when rotating keys
   # dataServiceEncryptionKey: 32 byte random string
+  # dataServiceInternalAuthnKey: 64 byte random string
   gitlab:
     ## Name of the postgres database to be used by Gitlab
     postgresDatabase: gitlabhq_production
@@ -51,17 +52,13 @@ global:
   gateway:
     ## Client secret of the renku client application registered in keycloak.
     ## Should be set to a proper value (i.e. by using openssl rand -hex 32) for production.
-    ## Can be set here or as .clientSecret outside of .global, the values set ouside of global (if defined) take precedence.
+    ## Can be set here or as .clientSecret outside .global, the values set outside global (if defined) take precedence.
     clientSecret:
-    ## Client secret of the renku-cli client application registered in keycloak.
-    ## Should be set to a proper value (i.e. by using openssl rand -hex 32) for production.
-    ## Can be set here or as .cliClientSecret outside of .global, the values set ouside of global (if defined) take precedence.
-    cliClientSecret:
     ## Client id and client secret of the renku gateway client application which is registered in GitLab.
-    ## Can be set here or as .gitlabClientId outside of .global, the values set ouside of global (if defined) take precedence.
+    ## Can be set here or as .gitlabClientId outside .global, the values set outside global (if defined) take precedence.
     gitlabClientId: renku-ui
     ## Should be set to a proper value (i.e. by using openssl rand -hex 32) for production.
-    ## Can be set here or as .gitlabClientSecret outside of .global, the values set ouside of global (if defined) take precedence.
+    ## Can be set here or as .gitlabClientSecret outside .global, the values set outside global (if defined) take precedence.
     gitlabClientSecret:
   uiserver:
     ## The client secret for the renku-ui client application registered in keycloak.
@@ -69,6 +66,7 @@ global:
   renku:
     ## Domain name for the deployed instance of renku
     domain: example.local
+
     ## Renku version to be used (currently for project creation in
     ## the UI) If not set explicitly the version will be picked up
     ## from the respective renku (sub)chart.
@@ -80,8 +78,7 @@ global:
     cli_version:
   externalServices:
     # If an external Postgres database is defined in global.externalServices.postgresql,
-    # global.externalServices.postgresql.enabled should be true, and postgresql.enabled should be false.
-    # By default, Renku-bundled Postgres is enabled.
+    # global.externalServices.postgresql.enabled should be true, and cnpg.install should be false.
     postgresql:
       enabled: false
       # host:
@@ -92,9 +89,11 @@ global:
       ## Alternatively an existing secret can be provided. Note that postgres
       ## DOES NOT tolerate a change of the admin password when upgrading.
       # password:
-  ## Use an existing secret instead of creating a new one. It must have a
-  ## postgres-password key containing the password for the posgres user.
-  # existingSecret:
+      ## Use an existing secret instead of setting the password above.
+      # existingSecret:
+      ## Key in the secret holding the admin password. If you are using a cloud-native Postgres (CNPG), a CloudNativePG cluster 
+      ## keeps the same value in the <cluster>-superuser Kubernetes secret under the "password" key.
+      existingSecretPasswordKey: postgres-password
 
   # Globally available solr (TBD)
   solr:
@@ -116,7 +115,7 @@ global:
     ## Specify the redis host and port. Notice that these settings only affect
     ## the subcharts which represent the applications which are clients to redis,
     ## but not the redis cluster deployment itself.
-    ## If you're deploying redis through this chart and you want to deviate from
+    ## If you're deploying redis through this chart, and you want to deviate from
     ## the defaults, you'll have to match whatever you set here in the non-global
     ## redis section below which defines the actual redis cluster.
     port: 26379
@@ -137,18 +136,19 @@ global:
   anonymousSessions:
     ## Set to true to enable anonymous sessions
     enabled: false
-  ## Specify the name of an existing K8s secret that contains the certificate
+  ## Specify the name of an existing K8s secret or configmap that contains the certificate
   ## if you would like to use a custom CA. The key for the secret
   ## should have the .crt extension otherwise it is ignored. The
-  ## keys across all secrets are mounted as files in one location so
+  ## keys across all secrets and configmaps are mounted as files in one location so
   ## the keys across all secrets have to be unique. In addition to the
   ## changes here modifications need to be made in the keycloak section below
   certificates:
     image:
       repository: renku/certificates
-      tag: "0.0.2"
+      tag: "0.0.3"
     customCAs: []
-    # - secret:
+    # - secret: a-secret-name
+    # - configMap: a-configmap-name
   ## Database credentials for postgres
   db:
     ## Used by the renku-data-services and potentially other backend services
@@ -189,6 +189,23 @@ networkPolicies:
   allowAllIngressFromPods: []
   ## List of namespaces that should be allowed all ingress to all services
   allowAllIngressFromNamespaces: []
+  sshProxy:
+    ## Egress rules for the SSH proxy. The proxy additionally reaches data-services
+    ## and sessions (same namespace) via rules hardcoded in the chart.
+    egress:
+      - to:
+          # DNS resolution
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: kube-system
+            podSelector:
+              matchLabels:
+                k8s-app: kube-dns
+        ports:
+          - port: 53
+            protocol: UDP
+          - port: 53
+            protocol: TCP
   sessions:
     egress:
       # NOTE: These prevent user sessions from accessing other services running in your cluster.
@@ -211,7 +228,7 @@ networkPolicies:
             protocol: TCP
       - to:
           # Allow access to any port/protocol as long as it is directed
-          # outside of the cluster. This is done by excluding
+          # outside the cluster. This is done by excluding
           # IP ranges which are reserved for private networking from
           # the allowed range.
           - ipBlock:
@@ -220,6 +237,21 @@ networkPolicies:
                 - 10.0.0.0/8
                 - 172.16.0.0/12
                 - 192.168.0.0/16
+      ## Depending on the ingress controller in your cluster you will need an
+      ## additional network policy like the one below. The example below is for ingress nginx.
+      ## This resolves issues with hairpinning where a session pod is accessing
+      ## a service that runs in the cluster but through its public URL.
+      ## Without this the session pods cannot reach services (Keycloak, data services) on the public URL.
+      # - to:
+      #     - namespaceSelector:
+      #         matchLabels:
+      #           kubernetes.io/metadata.name: app-routing-system
+      #       podSelector:
+      #         matchLabels:
+      #           app: nginx
+      #   ports:
+      #     - port: 443
+      #       protocol: TCP
 ## Alerts configuration
 alerts:
   ## Alertmanager webhook authentication
@@ -231,6 +263,22 @@ alerts:
     ## Client secret for the Alertmanager webhook OIDC client
     ## Will be auto-generated if not provided
     clientSecret:
+## Apps configuration
+apps:
+  enabled: false
+  # Apps are scaled to zero when idle, so the lobby page probes the app URL until it answers.
+  # These values bound how long a user waits there before being offered a manual retry.
+  appLobby:
+    # How many probes the lobby spends before giving up. Clamped to 1-100.
+    maxAttempts: 7
+    # How long a single probe may hang before it counts as failed. Clamped to 1000-300000.
+    probeTimeoutMs: 45000
+    # How long the lobby pauses between probes. Clamped to 0-60000.
+    retryDelayMs: 2000
+## Logging configuration (applied to all services that support it)
+logging:
+  ## Possible values are "json" and "plain". This defaults to "plain" if it's not set or any other value is provided.
+  logFormatStyle: plain
 ## Keycloak configuration
 keycloakx:
   ## Spawn a keycloak instance
@@ -256,18 +304,21 @@ keycloakx:
     - "--http-enabled=true"
     - "--http-port=8080"
     - "--hostname-strict=false"
-    - "--hostname-strict-https=false"
-    - "--auto-build"
+    - "--proxy-headers=xforwarded"
     # The following environment variables are provided to keycloak
     # as extraEnvFrom secrets.
   # renku-keycloak-postgres
-  # - DB_ADDR: database host                            value: <RELEASE-NAME>-postgresql
+  # - DB_ADDR: database host                            value: <RELEASE-NAME>-pg-rw
   # - DB_DATABASE: database name for keycloak           value: global.keycloak.postgresDatabase
   # - DB_USER: database username for keycloak database  value: global.keycloak.postgresUser
   # - DB_PASSWORD: database password for keycloak       value: global.keycloak.postgresPassword.value
   # keycloak-password-secret
-  # - KEYCLOAK_USER: keyclaok admin username            value: global.keycloak.user
+  # - KEYCLOAK_USER: keycloak admin username            value: global.keycloak.user
   # - KEYCLOAK_PASSWORD: keycloak admin password        value: global.keycloak.password.value
+  # Keycloak reads the database host from a secret via extraEnvFrom, which is
+  # fixed at pod start. Without this annotation Keycloak will not restart and see the new host if the Postgres host changes.
+  podAnnotations:
+    renku.io/db-host: '{{ include "renku.pgHost" . }}'
   extraEnvFrom: |
     - secretRef:
         name: renku-keycloak-postgres
@@ -291,13 +342,18 @@ keycloakx:
         defaultMode: 0777
         sources:
         {{- range $customCA := .Values.global.certificates.customCAs }}
+        {{- if $customCA.secret }}
           - secret:
               name: {{ $customCA.secret }}
-        {{- end -}}
-    {{- end -}}
+        {{- else if $customCA.configMap }}
+          - configMap:
+              name: {{ $customCA.configMap }}
+        {{- end }}
+        {{- end }}
+    {{- end }}
   ## Create a demo user in keycloak? Note that the password for the demo
   ## user must be queried from kubernetes (see the rendered NOTES.txt
-  ## template which is shown after a successul deployment).
+  ## template which is shown after a successful deployment).
   createDemoUser: false
   ## This section points to an image used to create
   ## a Renku realm and initialize it with the necessary
@@ -317,7 +373,7 @@ keycloakx:
     enabled: false
   extraInitContainers: |
     - name: theme-provider
-      image: renku/keycloak-theme:4.1.8
+      image: renku/keycloak-theme:4.1.10
       imagePullPolicy: IfNotPresent
       command:
         - sh
@@ -351,18 +407,24 @@ keycloakx:
     {{- end -}}
   ingress:
     enabled: false
-# Postgresql configuration
-# The bitnami postgres chart offers a variety of configuration options, most of
-# which are not explicitly mentioned here. We predominantly list the values where we
-# deviate from the defaults or where we expect the some deployment specific values
-# to be set. For all options and their defaults see:
-# https://github.com/bitnami/charts/tree/master/bitnami/postgresql#parameters
-# For production deployments check out
-# https://github.com/bitnami/charts/blob/master/bitnami/postgresql/values-production.yaml
-postgresql:
-  ## We use the defaults here. Note that these basic configs could also be set as
-  ## global values such that sub-charts can access them too.
+# Legacy bitnami postgres.
+# This postgres database is not used by any Renku services.
+# This section exists only to allow migrating the legacy database.
+# Renku supports two options for using Postgres:
+# 1. Using an externally managed Postgres. In this case you have to deploy Postgres yourself and provide
+#    credentials and information on how to connect to the database in global.externalServices.postgresql.
+# 2. If you already have the cloud-native Postgres (CNPG) operator installed in your cluster,
+#    then you can look at the `cnpg` section below which can be used to template the `Cluster`
+#    resource used by the operator as part of the Renku Helm chart. If you do not have the CNPG
+#    operator installed you have to install it in your cluster independently of Renku.
+#    See more information about the CNPG operator here: https://cloudnative-pg.io/docs.
+# Renku will migrate the old database for you only if you use the CNPG operator and you set the `cnpg.autoMigration`
+# flag to `true` below. In all other cases administrators have to do the DB migration manually.
+# Please refer to the instructions in helm-chart/utils/postgres_migrations/bitnami-to-cnpg.md
+# on how to manually perform the migration.
 
+postgresql:
+  enabled: true
   auth:
     username: postgres
     database: postgres
@@ -401,6 +463,36 @@ postgresql:
         cpu: 100m
         memory: 300Mi
 
+# Postgresql configuration
+# Renku deploys postgres through the CloudNativePG operator, which must be installed separately.
+# This section configures the Cluster that renku creates in its own namespace.
+# For all options see
+# https://cloudnative-pg.io/documentation/current/cloudnative-pg.v1/
+cnpg:
+  # If set to true Renku will create the Cluster custom resource
+  # that can be used by a pre-existing cloud-native Postgres operator to provision a Postgres database.
+  # Renku will never install the Postgres operator for you.
+  # Set to false if you provision the database yourself fully outside of Renku. In this case you need to set `global.externalServices.postgresql`.
+  install: true
+  # The namespace where the cloud-native Postgres operator is installed. 
+  # The chart opens a network policy for it, so a wrong
+  # value here leaves the Cluster hanging and never ready.
+  operatorNamespace: cnpg-system
+  # Import the databases and roles from the legacy postgresql section when
+  # the Cluster custom resource is first created. This only runs at creation: setting this
+  # on a Cluster that already exists does nothing, so the chart refuses it.
+  autoMigration: false
+  # The Cluster spec. Anything cnpg accepts goes here.
+  extraSpec:
+    instances: 1
+    storage:
+      size: 8Gi
+      # Omit storageClass to use the default storage class of the cluster.
+    resources:
+      requests:
+        cpu: 100m
+        memory: 300Mi
+
 redis:
   # If set to true, a HA redis will be included in the Renku release.
   install: true
@@ -421,7 +513,7 @@ redis:
 
   # the values below were taken from the default values for the chart
   # and adapted to our context. The following contains a mix of specific
-  # customisations plus some higher level defaults which have been
+  # customizations plus some higher level defaults which have been
   # retained here so someone can get some overview of what this values
   # file can do.
   fullnameOverride: renku-redis
@@ -549,14 +641,14 @@ ui:
     replicaCount: 1
     image:
       repository: renku/renku-ui
-      tag: "4.17.1"
+      tag: "4.37.0"
       pullPolicy: IfNotPresent
       ## Optionally specify an array of imagePullSecrets.
       ## Secrets must be manually created in the namespace.
       ## ref: https://kubernetes.io/docs/tasks/configure-pod-container/pull-image-private-registry/
       ##
       # pullSecrets:
-      #   - myRegistrKeySecretName
+      #   - myRegistryKeySecretName
     service:
       type: ClusterIP
       port: 80
@@ -577,7 +669,7 @@ ui:
     nodeSelector: {}
     tolerations: []
     affinity: {}
-    # This defines the message displayed on the home page of logged in users.
+    # This defines the message displayed on the home page of logged-in users.
     dashboardMessage:
       enabled: false
       # This is the main message and is rendered as Markdown content.
@@ -616,7 +708,7 @@ ui:
     uploadSizeThreshold:
       soft: 104857600 # 100MB
     # Any string here, other than 'false', will enable the maintenance page and be added on it as an info.
-    # Setting 'true' will display a standard message embedded in maintenace page.
+    # Setting 'true' will display a standard message embedded in maintenance page.
     maintenance: false
     sentry:
       enabled: false
@@ -624,7 +716,7 @@ ui:
       environment: ""
       sampleRate: 0 # number between 0 and 1. (e.g., to send 20% of transactions, set 0.2.)
     privacy:
-      # If you want to enable the Privacy Policy and Terms of Service pages, you shoud add your custom content
+      # If you want to enable the Privacy Policy and Terms of Service pages, you should add your custom content
       # in privacyPolicyContent and termsContent. Markdown is supported.
       page:
         enabled: false
@@ -741,7 +833,7 @@ ui:
     keepCookies: []
     image:
       repository: renku/renku-ui-server
-      tag: "4.17.1"
+      tag: "4.37.0"
       pullPolicy: IfNotPresent
     imagePullSecrets: []
     nameOverride: ""
@@ -810,19 +902,6 @@ amalthea:
       memory: 200Mi
     limits:
       memory: 200Mi
-## Used only if S3 Mounts are enabled
-dlf-chart:
-  csi-sidecars-rbac:
-    enabled: true
-  csi-nfs-chart:
-    enabled: false
-  csi-s3-chart:
-    mounter: "goofys"
-    enabled: true
-  csi-h3-chart:
-    enabled: false
-  dataset-operator-chart:
-    enabled: true
 csi-rclone: {}
   # This section is only relevant if you are installing csi-rclone as part of Renku
   ## Name of the csi storage class to use for RClone/Cloudstorage. Should be unique per cluster.
@@ -837,10 +916,6 @@ notebooks:
   cloudstorage:
     ## If enabled this will allow mounting of rclone cloudstorage
     enabled: false
-    ## should match csi-rclone.storageClassName if you use a custom name
-    # storageClass: csi-rclone
-    s3:
-      installDatashim: false
   # configuration for user session persistent volumes
   userSessionPersistentVolumes:
     enabled: true
@@ -880,13 +955,23 @@ notebooks:
     tokenUrl:
     authUrl:
     allowUnverifiedEmail: false
+    ## This value is a yaml string of a json list of URIs strings, i.e.
+    ## '["https://domain-a.example.org/*", "https://domain-b.example.net/*"]'
+    ## Each URI should follow the format expected by Keycloak in the Redirect
+    ## URIs field of a keycloak client.
+    extraRedirectUris: "[]"
+    ## This value is a yaml string of a json list of URIs strings, i.e.
+    ## '["https://domain-a.example.org/*", "https://domain-b.example.net/*"]'
+    ## Each URI should follow the format expected by Keycloak in the Web Origins
+    ## field of a keycloak client.
+    extraWebOrigins: "[]"
   sessionIngress:
     host:
     ## If you want to use the default cluster tls cert, set the flag below to true.
     ## In this case you do not need to define a tlsSecret. When the flag is set to true
     ## the tls section of the ingress for sessions gets templated with '{}' which indicates
     ## to ingress controllers to use the default TLS cert. Note that it could be that some
-    ## ingress contrllers do not support this option.
+    ## ingress controllers do not support this option.
     useDefaultClusterTlsCert: false
     tlsSecret:
     className: "nginx"
@@ -913,7 +998,7 @@ notebooks:
   ## dedicated nodes rather than on all nodes in a cluster. A strict setup where session pods
   ## are scheduled only on dedicated nodes and nothing else is scheduled on said nodes would involve:
   ## (i) taints on the nodes to prevent other non-session workloads from getting scheduled there,
-  ## (ii) tolerations below to make sure the user session pods can get schedulded on the dedicated nodes,
+  ## (ii) tolerations below to make sure the user session pods can get scheduled on the dedicated nodes,
   ## (iii) node affinity below to make sure the user sessions do not get scheduled on other nodes.
   sessionNodeSelector: {}
   sessionTolerations: []
@@ -969,7 +1054,7 @@ notebooks:
   ## such values are not provided explicitly in the post request.
   ## It is mandatory to provide all of these to deploy the helm chart.
   ## The defaults below do not have to be equal to the default values
-  ## specified in the server options for the UI above but they have to be
+  ## specified in the server options for the UI above, but they have to be
   ## within the available choices or valid ranges.
   serverDefaults:
     defaultUrl: "/lab"
@@ -991,14 +1076,15 @@ notebooks:
       tag: "1.31.1"
   gitHttpsProxy:
     image:
-      name: renku/git-https-proxy
-      tag: "1.31.1"
+      name: renku/sidecars
+      tag: "0.32.5"
+    args: ["gitproxy", "proxy"]
     port: 65480
     healthPort: 65481
   gitClone:
     image:
-      name: renku/git-clone
-      tag: "1.31.1"
+      name: renku/cloner
+      tag: "0.32.5"
   service:
     type: ClusterIP
     port: 80
@@ -1044,7 +1130,7 @@ notebooks:
     ## This is useful to make sure that the host can be properly recognized
     ## when connecting to a session. If left unset then the host keys are
     ## likely to change causing ssh connections to fail and require removing the
-    ## old keys from ~/.ssh/known_hosts. Therefore it is reccomended that this is
+    ## old keys from ~/.ssh/known_hosts. Therefore, it is reccomended that this is
     ## set for production. The required keys are:
     ## - ssh_host_dsa_key
     ## - ssh_host_dsa_key.pub
@@ -1055,38 +1141,6 @@ notebooks:
     ## - ssh_host_ed25519_key
     ## - ssh_host_ed25519_key.pub
     hostKeySecret:
-tests:
-  enabled: false
-  image:
-    repository: renku/tests
-    tag: "0.36.3"
-  resources:
-    requests:
-      memory: "3G"
-      cpu: "500m"
-      ephemeral-storage: "3G"
-  ## User account for running `helm test`
-  #parameters:
-  #  email: bwayne@example.com
-  #  username: bwayne
-  #  fullname: Bruce Wayne
-  #  password: IamBatman
-  #  provider:
-  #  register:
-  #  docsRun:
-  #  extantProject:
-  #  anonProject:
-  #  anonAvailable: false
-  #  batchRemove: false
-  #  removePattern:
-  #  testTarget:
-  resultsS3:
-    enabled: false
-    #  host:
-    #  bucket:
-    #  filename:
-    #  accessKey:
-    #  secretKey:
 ## Configuration for the Gateway service
 gateway:
   ## Optional list of allowed sources for Cross-Origin Resource Sharing.
@@ -1094,7 +1148,7 @@ gateway:
   allowOrigin:
   # - http://example.com
   # - https://foo.example.com
-  ## Set to true to enable the developement mode. This has negative security
+  ## Set to true to enable the development mode. This has negative security
   ## implications and should never be done in a production setting.
   development: false
   ## To protect the backend services from an excessive amount of API calls
@@ -1122,7 +1176,7 @@ gateway:
   secretKey:
   image:
     repository: renku/renku-gateway
-    tag: "1.9.0"
+    tag: "1.10.6"
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
@@ -1183,8 +1237,8 @@ swagger:
   enabled: true
   image:
     repository: swaggerapi/swagger-ui
-    tag: "latest"
-## The image used in startup scripts to initialize different postgress databases
+    tag: "v5.32.6"
+## The image used in startup scripts to initialize different postgres databases
 initDb:
   image:
     repository: renku/init-db
@@ -1205,14 +1259,21 @@ dataService:
     # If you are not allowed to create ClusterRoles in your cluster, you can disable the feature by setting
     # `enableResourcePool` to false.
     enableResourcePool: true
+  capacityReservation:
+    # Creates a PriorityClass with value -1 for placeholder pods so they are evicted
+    # when real user session pods need resources.
+    createPriorityClass: true
+    # Name of an existing PriorityClass to use for placeholder pods when createPriorityClass is false.
+    # If left empty and createPriorityClass is false, placeholder pods will have no priority class assigned.
+    existingPriorityClass: ""
   image:
     repository: renku/renku-data-service
-    tag: "0.68.1"
+    tag: "0.89.2"
     pullPolicy: IfNotPresent
   k8sWatcher:
     image:
       repository: renku/data-service-k8s-watcher
-      tag: "0.68.1"
+      tag: "0.89.2"
       pullPolicy: IfNotPresent
     resources: {}
     sentry:
@@ -1223,9 +1284,10 @@ dataService:
   dataTasks:
     image:
       repository: renku/data-service-data-tasks
-      tag: "0.68.1"
+      tag: "0.89.2"
       pullPolicy: IfNotPresent
     resources: {}
+    enableResourceRequestTracking: false
   service:
     type: ClusterIP
     port: 80
@@ -1257,21 +1319,38 @@ dataService:
   # Build session images from code repositories with Shipwright
   imageBuilders:
     # Experimental feature: enable at your own risk!
-    # The feature depends on Shipwright (version >= 0.15.x) being already installed independently from the Renku Helm chart.
+    # The feature depends on Shipwright (version >= 0.15.x) being already installed independently of the Renku Helm chart.
     enabled: false
     ## The container image prefix for images built from code
     outputImagePrefix: harbor.dev.renku.ch/renku-build/
+    ## Private repository support requires a dedicated registry and is a separate feature.
+    privateRepositoryBuilds:
+      enabled: false
+      ## The container image prefix for images built from private code
+      outputPrivateImagePrefix: "harbor.dev.renku.ch/renku-private-build/"
+      ## The name of the secret used to push images built from private code.
+      pushPrivateSecretName: "renku-build-private-docker-secret"
+      ## The name of the secret used to pull images built from private code.
+      pullPrivateSecretName: "renku-pull-private-docker-secret"
+
+    ## DO NOT USE IN PRODUCTION
+    insecureOutput:
+      ## When enabled, allows build to push to insecure registries (e.g. http, self-signed certificate)
+      enabled: false
+      ## Comma separated list of insecure registries (e.g. http, self-signed certificate)
+      registries: ""
+
     ## The builder image (see https://buildpacks.io/docs/for-platform-operators/concepts/builder/)
-    builderImage: "ghcr.io/swissdatasciencecenter/renku-frontend-buildpacks/selector:0.2.3"
+    builderImage: "ghcr.io/swissdatasciencecenter/renku-frontend-buildpacks/selector:0.12.4"
     ## The run image (see https://buildpacks.io/docs/for-platform-operators/concepts/base-images/)
-    runImage: "ghcr.io/swissdatasciencecenter/renku-frontend-buildpacks/run-image:0.2.3"
+    runImage: "ghcr.io/swissdatasciencecenter/renku-frontend-buildpacks/run-image:0.12.4"
     ## The name of the BuildStrategy to use for image builds.
     strategyName: renku-buildpacks-v3
     ## Configuration overrides for specific target platforms
     platformOverrides: {}
       # linux/arm64:
-      #   builderImage: "ghcr.io/swissdatasciencecenter/renku-frontend-buildpacks/cuda-selector:0.2.3"
-      #   runImage: "ghcr.io/swissdatasciencecenter/renku-frontend-buildpacks/cuda-run-image:0.2.3"
+      #   builderImage: "ghcr.io/swissdatasciencecenter/renku-frontend-buildpacks/cuda-selector:0.12.4"
+      #   runImage: "ghcr.io/swissdatasciencecenter/renku-frontend-buildpacks/cuda-run-image:0.12.4"
       #   strategyName: renku-buildpacks-v3
       #   nodeSelector:
       #     kubernetes.io/arch: arm64
@@ -1301,8 +1380,40 @@ dataService:
         key: renku.io/dedicated
         operator: Equal
         value: image-build
+  dataDeposits:
+    image: ghcr.io/swissdatasciencecenter/renku-cli:v0.3.0
+    ## The node selector for running data upload jobs
+    nodeSelector:
+      renku.io/node-purpose: user
+    ## The tolerations for running data upload jobs
+    tolerations:
+      - effect: NoSchedule
+        key: renku.io/dedicated
+        operator: Equal
+        value: user
+    envidat:
+      exportsEnabled: false
+      url: https://envidat.ch
+      rcloneImage: rclone/rclone:1
+      s3:
+        ## The secret name that stores the S3 ACCESS_KEY_ID, SECRET_ACCESS_KEY, ENDPOINT, BUCKET for uploading data to Envidat
+        ## The keys in the Kubernetes secret should have the same names as the terms mentioned above.
+        credentialsSecretName: renku-envidat-s3-credentials
+    scicat:
+      url: https://discovery.psi.ch
+      apiUrl: https://dacat.psi.ch/api/v3
+      image: ghcr.io/swissdatasciencecenter/scicat-cli:latest
+      testEnv: false
+  # Configuration values for persisted logs
+  persistedLogs:
+    ## If set to true, enables logs to be pulled from Loki into the backend database.
+    enabled: false
+    ## The base URL for the Loki read API
+    lokiReadUrl: "http://loki-read.monitoring.svc.cluster.local:3100/"
+    ## The TTL for persisted logs
+    ttlSeconds: 86400 # 24 hours
   ## The service account used in the Amalthea session pods for the resource pool(s) that use the local cluster.
-  ## The only use for this is if you want to use a different SCC than the default in Openshift.
+  ## The only use for this is if you want to use a different SCC than the default in OpenShift.
   ## The service account is not mounted in the session. Leaving the default value of "" means that
   ## a service account will not be specified for the Session spec.
   localClusterSessionServiceAccount: ""
@@ -1313,6 +1424,77 @@ dataService:
   ## If the value is not set then a secret is not mounted.
   ## The secret should be in the same namespace as where all the Renku services are installed.
   remoteClustersKubeconfigSecretName: ""
+  ## Enables long-lived project storage where the same storage is shared among all users of the project.
+  ## This storage lives for the duration of the project, it outlives sessions.
+  ## A read-write-many storage class is required for this.
+  ## Keep in mind that some read-write-many storage classes do not have real limits on the size
+  ## and will keep growing - especially if backed by object storage under the hood.
+  ## The storage class also has to support automatic volume provisioning. Renku will just create a PVC, and will
+  ## expect that the PV will be automatically provisioned.
+  ## When you use this feature you should also setup backups for the volumes that are used for project storage.
+  projectStorage:
+    enabled: false
+    ## If you leave the storage class as null, the default storage class will be used.
+    ## NOTE: In many cases the default storage class does not support read-write-many access.
+    storageClass: null
+    ## The max storage that the API will accept when the storage is created.
+    ## This is the upper limit of what the users can request. When they create the project storage
+    ## user have the option to set a lower value. The value cannot be lower than 1 Gb.
+    storageMaxSizeGb: 10
+
+## Enables SSH access to sessions in Renku.
+## Currently only sessions that use buildpacks and are built from code are supported.
+## The old ssh section of the values file is completely abandoned and unrelated to this and will be ignored.
+## The ssh proxy routes authenticates and then routes SSH connections to each renku session.
+sshProxy:
+  enabled: false
+  image:
+    repository: renku/ssh-proxy
+    tag:
+    pullPolicy: IfNotPresent
+  ## The port where the SSH proxy will be accessible to from the outside.
+  ## If not 22 then users connecting to their session will have to specify the port.
+  port: 22
+  service:
+    ## If true will create a LoadBalancer type service for ingress into the SSH proxy and access to sessions.
+    ## If disabled you have to create the ingress/service to get SSH connections from outside the cluster to the proxy.
+    enabled: true
+    ## Additional annotations that can be added to the service.
+    annotations: {}
+  ## The SSH host key presented to all users trying to use SSH to access a session.
+  ## If not provided we will automatically generate a host key.
+  ## Rotating or changing this will cause disruptions for users who have already accessed sessions using the old key.
+  ## The warning that users will see after the rotation of these keys is like this:
+  ## Therefore rotation of the host keys has to be done after all users have been warned that it will happen.
+  ##    @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+  ##    @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @
+  ##    @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+  ##    IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!
+  ##    Someone could be eavesdropping on you right now (man-in-the-middle attack)!
+  ##    It is also possible that a host key has just been changed.
+  openSshHostKey:
+  ## The domain where the the SSH server will run.
+  domain: ssh.example.local
+  sentry:
+    enabled: false
+    dsn:
+    environment:
+    sampleRate: 0.1
+  replicaCount: 2
+  podAnnotations: {}
+  ## Proxy-specific hardening, merged over the global podSecurityContext.
+  podSecurityContext:
+    seccompProfile:
+      type: RuntimeDefault
+  ## Proxy-specific hardening, merged over the global securityContext.
+  securityContext:
+    readOnlyRootFilesystem: true
+  resources: {}
+  updateStrategy: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
 posthog:
   enabled: false
   # the posthog api key
@@ -1341,7 +1523,7 @@ authz:
 secretsStorage:
   image:
     repository: renku/secrets-storage
-    tag: "0.68.1"
+    tag: "0.89.2"
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
@@ -1359,18 +1541,6 @@ secretsStorage:
   nodeSelector: {}
   tolerations: []
   affinity: {}
-
-# When this is set to false the gateway and data service will ignore the Gitlab
-# that can be integrated with Renku and will not ask users to log into this Gitlab.
-# NOTE: This flag has no effect on the core service and knowledge graph. Therefore
-# setting this to false should only be done if the enableV1Services flag is also false.
-# When this is set to false the gateway will not inject the internal gitlab tokens and
-# the data service will not require them and if tokens are passed it will just ignore them.
-# Setting this to false in existing Renku deployment will result in code repositories
-# that use the internal Gitlab not functioning properly. If you still want to set this
-# to false and keep operating with an internal Gitlab you should create an Integration
-# with the internal Gitlab and ask users to activate the connection.
-enableInternalGitlab: true
 
 podSecurityContext: {}
 securityContext:
