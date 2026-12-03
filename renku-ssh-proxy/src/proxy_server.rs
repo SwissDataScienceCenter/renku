@@ -240,7 +240,6 @@ impl server::Handler for ProxyHandler {
         reply: server::ChannelOpenHandle,
         session: &mut server::Session,
     ) -> Result<()> {
-        self.touch();
         log::debug!("Entering channel_open_session");
         let client_id = channel.id();
         let upstream = self.connect_target().await?;
@@ -308,7 +307,6 @@ impl server::Handler for ProxyHandler {
         sig: Sig,
         _session: &mut server::Session,
     ) -> Result<(), Self::Error> {
-        self.touch();
         log::debug!("Sending signal {:?}...", sig);
         self.forward(&channel, SshMsg::Signal(sig)).await
     }
@@ -319,7 +317,6 @@ impl server::Handler for ProxyHandler {
         data: &[u8],
         session: &mut server::Session,
     ) -> Result<()> {
-        self.touch();
         log::debug!("Sending exec...");
         self.forward(&channel, SshMsg::Exec(data.to_vec())).await?;
         session.channel_success(channel)?;
@@ -383,7 +380,6 @@ impl server::Handler for ProxyHandler {
         name: &str,
         session: &mut server::Session,
     ) -> Result<()> {
-        self.touch();
         log::debug!("Sending subsystem request...");
         self.forward(&channel, SshMsg::Subsystem(name.to_string()))
             .await?;
@@ -401,7 +397,6 @@ impl server::Handler for ProxyHandler {
         reply: server::ChannelOpenHandle,
         session: &mut server::Session,
     ) -> Result<()> {
-        self.touch();
         if ProxyHandler::is_allowed_forward_target(host_to_connect) {
             let client_id = channel.id();
             log::debug!(

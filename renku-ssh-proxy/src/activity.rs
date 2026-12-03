@@ -6,7 +6,14 @@ use tokio::time::Instant;
 /// Section 3 of the build shares it as the refresh debounce (at most one touch per window).
 pub(crate) const REFRESH_WINDOW: Duration = Duration::from_secs(5 * 60);
 
-/// Client input on one connection. Output, EOF/close and keepalives never touch it.
+/// Client input on one connection. Counts as presence: data on any channel,
+/// `pty_request` and `shell_request`. Never counts: `exec_request`,
+/// `subsystem_request`, `channel_open_session`, `channel_open_direct_tcpip`,
+/// `window_change_request`, `signal`, output, EOF/close and keepalives.
+/// Terminal replies are excluded later in the stack (#4777).
+///
+/// These call sites cannot be unit-tested because russh's `server::Session` has
+/// no public constructor, so this list is the contract.
 #[derive(Debug, Default)]
 pub(crate) struct Activity {
     last_input: Option<Instant>,
