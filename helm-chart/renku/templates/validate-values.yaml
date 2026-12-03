@@ -8,7 +8,7 @@ Keycloak checks.
 */}}
 
 {{- if hasKey .Values "keycloakx" }}
-  {{- fail "The `keycloakx` subchart has been replaced by the Keycloak Operator. Move your values under `keycloak` and remove the `keycloakx` section." }}
+  {{- fail "The `keycloakx` subchart has been replaced by the Keycloak Operator. Move your values under `keycloak`, migrate the data and remove the `keycloakx` section." }}
 {{- end }}
 
 {{- if and .Values.keycloak.install .Values.global.keycloak.url }}
