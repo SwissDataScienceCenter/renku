@@ -126,6 +126,10 @@ pub(crate) async fn run_timer<C: SessionClient, A: SessionAlerts>(
             }
         }
 
+        let active = activity
+            .lock()
+            .expect("activity mutex poisoned")
+            .is_active(REFRESH_WINDOW);
         match decide(active, remaining(last_read.as_ref(), now)) {
             TimerAction::Reset => {
                 last_read = None;
@@ -253,6 +257,7 @@ mod tests {
         reads: AtomicUsize,
         touch_script: Mutex<VecDeque<Scripted>>,
         read_script: Mutex<VecDeque<Scripted>>,
+        read_gate: Mutex<Option<Arc<Notify>>>,
     }
 
     impl FakeClient {
@@ -305,6 +310,10 @@ mod tests {
         ) -> impl Future<Output = SessionResult<SessionDeadline>> + Send {
             async move {
                 self.reads.fetch_add(1, Ordering::Relaxed);
+                let gate = self.read_gate.lock().unwrap().clone();
+                if let Some(gate) = gate {
+                    gate.notified().await;
+                }
                 match self
                     .read_script
                     .lock()
@@ -794,6 +803,23 @@ mod tests {
             timer.handle.is_finished(),
             "a terminal re-read stops the loop"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_input_during_deadline_read_does_not_warn() {
+        let timer = Timer::start().await;
+        timer.fake.script_read(Some(WARN_LEAD));
+        let release = Arc::new(Notify::new());
+        *timer.fake.read_gate.lock().unwrap() = Some(release.clone());
+        tokio::task::yield_now().await;
+        assert_eq!(timer.fake.reads(), 1, "the deadline read is pending");
+
+        timer.input().await;
+        release.notify_one();
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        assert!(timer.alerts.warns().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
