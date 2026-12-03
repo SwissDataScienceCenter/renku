@@ -175,20 +175,18 @@ impl ProxyHandler {
     }
 
     /// Records client input and wakes the refresh task when the window reopens.
-    fn touch(&self) -> bool {
+    fn touch(&self) {
         // A poison means a panic unwound through this per-connection lock. Nothing in the
         // compare-and-store below can panic, so poisoning is a programming error: fail
         // loudly here (one connection's task dies) rather than recover and hide the bug.
         // The lock is per connection, so no other connection can observe the poison.
-        let reopened = self
-            .activity
-            .lock()
-            .expect("activity mutex poisoned")
-            .touch(REFRESH_WINDOW);
+        let mut activity = self.activity.lock().expect("activity mutex poisoned");
+        let reopened = !activity.is_active(REFRESH_WINDOW);
+        activity.touch();
+        drop(activity);
         if reopened {
             self.activity_notify.notify_one();
         }
-        reopened
     }
 
     fn is_allowed_forward_target(host: &str) -> bool {
@@ -620,13 +618,29 @@ fn test_handler() -> ProxyHandler {
 async fn test_touch_signals_only_after_the_window() {
     let mut template = test_handler();
     let handler = template.new_client(None);
-    assert!(handler.touch(), "first input opens the window");
-    assert!(!handler.touch(), "input inside the window does not signal");
-    tokio::time::advance(REFRESH_WINDOW).await;
+    let notify = handler.activity_notify.clone();
     assert!(
-        handler.touch(),
-        "first input after the window signals again"
+        !handler.activity.lock().unwrap().is_active(REFRESH_WINDOW),
+        "no input yet"
     );
+    handler.touch();
+    assert!(handler.activity.lock().unwrap().is_active(REFRESH_WINDOW));
+    tokio::time::timeout(Duration::from_millis(50), notify.notified())
+        .await
+        .expect("opening the window signals");
+    handler.touch();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), notify.notified())
+            .await
+            .is_err(),
+        "input inside the window does not signal"
+    );
+    tokio::time::advance(REFRESH_WINDOW).await;
+    assert!(!handler.activity.lock().unwrap().is_active(REFRESH_WINDOW));
+    handler.touch();
+    tokio::time::timeout(Duration::from_millis(50), notify.notified())
+        .await
+        .expect("input after the window signals again");
 }
 
 #[tokio::test(start_paused = true)]
@@ -635,11 +649,24 @@ async fn test_connections_do_not_share_activity() {
     let first = template.new_client(None);
     let second = template.new_client(None);
     let first_notify = first.activity_notify.clone();
-    assert!(first.touch());
+    assert!(!first.activity.lock().unwrap().is_active(REFRESH_WINDOW));
+    assert!(!second.activity.lock().unwrap().is_active(REFRESH_WINDOW));
+    first.touch();
+    tokio::time::timeout(Duration::from_millis(50), first_notify.notified())
+        .await
+        .expect("the first connection signals");
     assert!(
-        second.touch(),
-        "the second connection starts its own window"
+        first.activity.lock().unwrap().is_active(REFRESH_WINDOW),
+        "the first connection has its own window"
     );
+    assert!(
+        !second.activity.lock().unwrap().is_active(REFRESH_WINDOW),
+        "the second connection starts closed"
+    );
+    second.touch();
+    tokio::time::timeout(Duration::from_millis(50), second.activity_notify.notified())
+        .await
+        .expect("the second connection starts its own window");
     assert!(!Arc::ptr_eq(&first_notify, &second.activity_notify));
     drop(first);
     assert!(

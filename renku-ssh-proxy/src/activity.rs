@@ -20,16 +20,20 @@ pub(crate) struct Activity {
 }
 
 impl Activity {
-    /// Records input; true when this input reopened the window (it was inactive before).
-    pub(crate) fn touch(&mut self, window: Duration) -> bool {
-        let was_active = self.is_active(window);
+    /// Records input.
+    pub(crate) fn touch(&mut self) {
         self.last_input = Some(Instant::now());
-        !was_active
     }
 
     /// Whether there was input within `window`. No input ever means inactive.
     pub(crate) fn is_active(&self, window: Duration) -> bool {
         self.last_input.is_some_and(|at| at.elapsed() < window)
+    }
+
+    /// The instant the activity window closes after the last input; `None` with no input.
+    #[allow(dead_code)] // consumed by the refresh timer added with the keepalive work
+    pub(crate) fn idle_at(&self, window: Duration) -> Option<Instant> {
+        self.last_input.map(|at| at + window)
     }
 }
 
@@ -42,7 +46,7 @@ mod tests {
     async fn test_window_boundary() {
         let mut activity = Activity::default();
         assert!(!activity.is_active(REFRESH_WINDOW), "no input is inactive");
-        activity.touch(REFRESH_WINDOW);
+        activity.touch();
         assert!(activity.is_active(REFRESH_WINDOW));
         tokio::time::advance(REFRESH_WINDOW - Duration::from_secs(1)).await;
         assert!(activity.is_active(REFRESH_WINDOW));
@@ -54,17 +58,26 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_touch_reports_the_edge_only() {
+    async fn test_touch_only_records() {
         let mut activity = Activity::default();
-        assert!(activity.touch(REFRESH_WINDOW), "first input is an edge");
-        assert!(
-            !activity.touch(REFRESH_WINDOW),
-            "input inside the window is not"
-        );
+        activity.touch();
+        assert!(activity.is_active(REFRESH_WINDOW), "input opens the window");
         tokio::time::advance(REFRESH_WINDOW).await;
         assert!(
-            activity.touch(REFRESH_WINDOW),
-            "input after the window is an edge again"
+            !activity.is_active(REFRESH_WINDOW),
+            "a window later it is closed"
         );
+        activity.touch();
+        assert!(activity.is_active(REFRESH_WINDOW), "input reopens it");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_idle_at_is_one_window_after_the_input() {
+        let mut activity = Activity::default();
+        assert_eq!(activity.idle_at(REFRESH_WINDOW), None, "never touched");
+        activity.touch();
+        let idle_at = activity.idle_at(REFRESH_WINDOW).unwrap();
+        tokio::time::advance(REFRESH_WINDOW).await;
+        assert_eq!(tokio::time::Instant::now(), idle_at);
     }
 }
