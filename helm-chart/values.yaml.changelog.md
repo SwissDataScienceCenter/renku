@@ -9,7 +9,7 @@ Please follow this convention when adding a new row
 
 Keycloak is now deployed as a `Keycloak` resource reconciled by the
 [Keycloak Operator](https://www.keycloak.org/operator/installation) instead of the `keycloakx`
-subchart.
+subchart. This will delete keycloak deployed via the subchart and may result in data loss.
 
 * DELETE `keycloakx`, the whole section. The chart refuses to render while it is present.
 * NEW `keycloak.install`, replaces `keycloakx.enabled`.
