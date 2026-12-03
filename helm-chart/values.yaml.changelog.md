@@ -5,11 +5,11 @@ For changes that require manual steps other than changing values, please check o
 Please follow this convention when adding a new row
 * `<type: NEW|EDIT|DELETE> - *<resource name>*: <details>`
 
-## Upgrading to Renku 2.XX.0
+## Upgrading to Renku 2.25.0
 
 Keycloak is now deployed as a `Keycloak` resource reconciled by the
 [Keycloak Operator](https://www.keycloak.org/operator/installation) instead of the `keycloakx`
-subchart.
+subchart. This will delete keycloak deployed via the subchart and may result in data loss.
 
 * DELETE `keycloakx`, the whole section. The chart refuses to render while it is present.
 * NEW `keycloak.install`, replaces `keycloakx.enabled`.
