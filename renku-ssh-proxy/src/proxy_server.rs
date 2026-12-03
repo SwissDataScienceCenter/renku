@@ -174,12 +174,10 @@ impl ProxyHandler {
         Ok(())
     }
 
-    /// Records client input and wakes the refresh task when the window reopens.
+    /// Notifies `activity_notify` when the presence window reopens (at most once per window).
     fn touch(&self) {
-        // A poison means a panic unwound through this per-connection lock. Nothing in the
-        // compare-and-store below can panic, so poisoning is a programming error: fail
-        // loudly here (one connection's task dies) rather than recover and hide the bug.
-        // The lock is per connection, so no other connection can observe the poison.
+        // A poison means a panic unwound through this per-connection lock, which nothing
+        // guarded here can cause: a poison is a bug, so fail loudly rather than hide it.
         let mut activity = self.activity.lock().expect("activity mutex poisoned");
         let reopened = !activity.is_active(REFRESH_WINDOW);
         activity.touch();

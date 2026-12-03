@@ -3,35 +3,31 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 /// Presence window: input within this window means the connection is active.
-/// Section 3 of the build shares it as the refresh debounce (at most one touch per window).
 pub(crate) const REFRESH_WINDOW: Duration = Duration::from_secs(5 * 60);
 
 /// Client input on one connection. Counts as presence: data on any channel,
 /// `pty_request` and `shell_request`. Never counts: `exec_request`,
 /// `subsystem_request`, `channel_open_session`, `channel_open_direct_tcpip`,
 /// `window_change_request`, `signal`, output, EOF/close and keepalives.
-/// Terminal replies are excluded later in the stack (#4777).
 ///
-/// These call sites cannot be unit-tested because russh's `server::Session` has
-/// no public constructor, so this list is the contract.
+/// The call sites cannot be unit-tested (`server::Session` has no public
+/// constructor), so this list is the contract.
 #[derive(Debug, Default)]
 pub(crate) struct Activity {
     last_input: Option<Instant>,
 }
 
 impl Activity {
-    /// Records input.
     pub(crate) fn touch(&mut self) {
         self.last_input = Some(Instant::now());
     }
 
-    /// Whether there was input within `window`. No input ever means inactive.
     pub(crate) fn is_active(&self, window: Duration) -> bool {
         self.last_input.is_some_and(|at| at.elapsed() < window)
     }
 
     /// The instant the activity window closes after the last input; `None` with no input.
-    #[allow(dead_code)] // consumed by the refresh timer added with the keepalive work
+    #[allow(dead_code)] // no non-test caller yet
     pub(crate) fn idle_at(&self, window: Duration) -> Option<Instant> {
         self.last_input.map(|at| at + window)
     }
