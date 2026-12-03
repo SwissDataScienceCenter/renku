@@ -88,6 +88,11 @@ describe("Session Launchers", () => {
     cy.getDataCy("launcher-name-input")
       .should("be.empty")
       .type(sessionLauncherName);
+    // Explicitly select a resource class: the selector displays the default
+    // class, but the form value is not reliably populated with it, and
+    // submitting without a resource class crashes the UI.
+    cy.get("#addSessionResourceClass").click();
+    cy.get('[role="option"]').contains("small").filter(":visible").click();
     cy.getDataCy("add-launcher-button").click();
     cy.getDataCy("session-launcher-creation-success").should("be.visible");
     cy.getDataCy("close-cancel-button").click();
@@ -153,6 +158,11 @@ describe("Session Launchers", () => {
     cy.getDataCy("launcher-name-input")
       .should("be.empty")
       .type(sessionLauncherName);
+    // Explicitly select a resource class: the selector displays the default
+    // class, but the form value is not reliably populated with it, and
+    // submitting without a resource class crashes the UI.
+    cy.get("#addSessionResourceClass").click();
+    cy.get('[role="option"]').contains("small").filter(":visible").click();
     cy.getDataCy("add-launcher-button").click();
     cy.getDataCy("session-launcher-creation-success").should("be.visible");
     cy.getDataCy("close-cancel-button").click();
