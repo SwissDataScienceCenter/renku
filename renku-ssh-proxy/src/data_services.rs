@@ -66,6 +66,18 @@ fn non_negative_seconds(seconds: i64) -> Duration {
     Duration::from_secs(seconds.max(0) as u64)
 }
 
+/// Whole seconds remaining until a deadline, rounded up so the proxy never closes early.
+fn remaining_from(
+    will_hibernate_at: Option<jiff::Timestamp>,
+    now: jiff::Timestamp,
+) -> Option<Duration> {
+    will_hibernate_at.map(|deadline| {
+        let nanos = (deadline.as_nanosecond() - now.as_nanosecond()).max(0);
+        let secs = (nanos as u128).div_ceil(1_000_000_000);
+        Duration::from_secs(secs as u64)
+    })
+}
+
 #[derive(serde::Serialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 struct SessionAuthorizeRequest {
@@ -186,7 +198,7 @@ impl Client {
         let deadline = parse_timestamp(body.status.will_hibernate_at);
         let interaction = parse_timestamp(body.last_interaction);
         Ok(SessionDeadline {
-            remaining: deadline.map(|t| non_negative_seconds(t.as_second() - now.as_second())),
+            remaining: remaining_from(deadline, now),
             since_input: interaction.map(|t| non_negative_seconds(now.as_second() - t.as_second())),
             // Only a terminal session is not alive: a readiness blip or a future
             // Amalthea state must not stop the proxy's per-connection timer.
@@ -216,7 +228,7 @@ impl Client {
         }
         let token = self
             .token_provider
-            .refresh()
+            .refresh(&token)
             .await
             .map_err(SessionError::Failed)?;
         let resp = build(&token)
@@ -272,6 +284,20 @@ mod tests {
         let base = Url::parse("http://ds/api/data/").unwrap();
         let url = make_url(&base, ["sessions", "s1"]).unwrap();
         assert_eq!(url.as_str(), "http://ds/api/data/sessions/s1");
+    }
+
+    #[test]
+    fn test_remaining_rounds_up_to_the_next_second() {
+        let now = jiff::Timestamp::from_second(1_000_000).unwrap();
+        let deadline = now
+            .checked_add(jiff::SignedDuration::from_millis(400))
+            .unwrap();
+        assert_eq!(
+            remaining_from(Some(deadline), now),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(remaining_from(Some(now), now), Some(Duration::ZERO));
+        assert_eq!(remaining_from(None, now), None);
     }
 
     const TOKEN_PATH: &str = "/auth/realms/test/protocol/openid-connect/token";
