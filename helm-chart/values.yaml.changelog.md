@@ -5,6 +5,11 @@ For changes that require manual steps other than changing values, please check o
 Please follow this convention when adding a new row
 * `<type: NEW|EDIT|DELETE> - *<resource name>*: <details>`
 
+## Upgrading to Renku 2.25.0
+
+* NEW `networkPolicies.hardened`: it is now possible to configure whether Renku's network policy uses the hardened mode (default since this version) meaning that the deployment uses a default deny all ingress and egress policy or the non-hardened mode (which matches current behavior) that is a deny all ingress only.
+* New `networkPolicies.build.egress`: extra egress rules that will be added to the ones allowing external communication. They will be useful for example to access a harbor instance hosted in the same cluster through an ingress controller.
+
 ## Upgrading to Renku 2.24.0
 
 * NEW `global.proxy` to route outgoing HTTP(S) traffic through an HTTP proxy, for clusters that can only reach the internet through one. When `global.proxy.enabled` is `true`, all Renku containers get `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` (upper and lower case), and the proxy settings are passed to the data service for user sessions. `NO_PROXY` is computed from the chart's Services; add extra entries to `global.proxy.noProxy`. Set `global.proxy.networkPolicy.cidr` if the session egress network policy blocks the proxy. While the proxy is enabled, the UI server reaches the gateway through its in-cluster Service instead of the public URL.
