@@ -46,11 +46,15 @@ global environments and custom-image environments are not supported yet.
 ## 2. Create a SSH session launcher and start it
 
 Create a session launcher from a code-based environment, and select **ssh** as front end.
-Start the session in the UI and you copy the **session name** that appears in RenkuLab.
-
    <p class="image-container-l">
    ![image.png](./connect-to-renku-session-with-ssh-20.png)
    </p>
+
+Start the session in the UI and you copy the **session name** that appears in RenkuLab.
+   <p class="image-container-l">
+   ![image.png](./connect-to-renku-session-with-ssh-30.png)
+   </p>
+
 
 ## 3. Connect from your terminal
 
@@ -61,8 +65,6 @@ ssh <session-name>@ssh.<renku-domain>
 - `<session-name>` is the name of your running session.
 - `<renku-domain>` is the domain of your RenkuLab deployment. For
   `renkulab.io` the host is `ssh.renkulab.io`.
-  <!-- TODO: verify the host for renkulab.io -->
-
 The first time you connect, SSH asks you to confirm the host key. Type `yes`.
 To leave the session, type `exit`.
 
@@ -90,7 +92,6 @@ update `User` when you launch a new one.
 3. Enter `<session-name>@ssh.<renku-domain>`, or choose the host you added to
    your SSH config.
 4. Open the folder `/home/renku/work/` to see your project files.
-   <!-- TODO: confirm the working directory for SSH connections -->
 
 :::note
 
@@ -105,18 +106,6 @@ to the **Remote.SSH: Default Extensions** setting.
 Any IDE that supports remote development over SSH should work, for example
 the JetBrains IDEs through JetBrains Gateway. Use the same host and user as
 above.
-
-## 5. Open web apps running in the session
-
-If you start a web app in the session (for example Streamlit on port 8000),
-forward the port to your computer:
-
-```bash
-ssh -L 8000:localhost:8000 <session-name>@ssh.<renku-domain>
-```
-
-Then open `http://localhost:8000` in your local browser. VS Code forwards
-ports for you automatically. You'll see them in the **Ports** tab.
 
 ## When you're done
 
