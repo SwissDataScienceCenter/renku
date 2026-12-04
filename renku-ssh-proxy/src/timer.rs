@@ -1,5 +1,3 @@
-//! The per-connection session timer: refresh on input, read once input stops.
-
 use crate::activity::{Activity, REFRESH_WINDOW};
 use crate::data_services::{SessionClient, SessionError};
 use std::sync::Arc;
@@ -8,7 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-/// Starts the timer for one connection.
 pub(crate) fn spawn_timer<C: SessionClient + 'static>(
     client: Arc<C>,
     session: String,
@@ -38,7 +35,6 @@ fn next_wake(
     wake
 }
 
-/// Keeps the session alive while input flows and reads the deadline at startup and when input stops.
 pub(crate) async fn run_timer<C: SessionClient>(
     client: Arc<C>,
     session: String,
@@ -279,7 +275,6 @@ mod tests {
                 notify.clone(),
                 alive.clone(),
             ));
-            // Let the loop reach its first wait before any test advances time.
             tokio::task::yield_now().await;
             tokio::task::yield_now().await;
             Timer {
@@ -291,7 +286,6 @@ mod tests {
             }
         }
 
-        /// Simulates one keystroke: records input and wakes the loop only when the window reopens.
         async fn input(&self) {
             let reopened = {
                 let mut activity = self.activity.lock().unwrap();

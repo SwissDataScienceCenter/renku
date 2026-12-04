@@ -83,23 +83,18 @@ struct Cli {
     #[arg(long, env = "RENKU_SSH_PROXY_SECRET_SERVICE_URL")]
     secret_service_url: Option<String>,
 
-    /// Keycloak base URL, e.g. https://keycloak.example.com/auth/
     #[arg(long, env = "RENKU_SSH_PROXY_KEYCLOAK_URL")]
     keycloak_url: Option<String>,
 
-    /// Keycloak realm that holds the ssh-proxy client.
     #[arg(long, env = "RENKU_SSH_PROXY_KEYCLOAK_REALM")]
     keycloak_realm: Option<String>,
 
-    /// Keycloak client id for the client-credentials grant.
     #[arg(long, env = "RENKU_SSH_PROXY_KEYCLOAK_CLIENT_ID")]
     keycloak_client_id: Option<String>,
 
-    /// Keycloak client secret for the client-credentials grant.
     #[arg(long, env = "RENKU_SSH_PROXY_KEYCLOAK_CLIENT_SECRET")]
     keycloak_client_secret: Option<String>,
 
-    /// Base URL of the data-services API, ending in /api/data.
     #[arg(long, env = "RENKU_SSH_PROXY_DATA_SERVICES_URL")]
     data_services_url: Option<String>,
 
@@ -204,8 +199,6 @@ pub struct Settings {
     pub data_services_url: String,
 }
 
-/// Keycloak and data-services values for the session deadline, resolved together so
-/// tests do not need the SSH key files `Settings::resolve` loads.
 fn resolve_data_services(cli: &Cli, file: &FileConfig) -> Result<(KeycloakSettings, String)> {
     let keycloak_url = cli
         .keycloak_url

@@ -246,7 +246,6 @@ impl server::Handler for ProxyHandler {
         log::debug!("Entering channel_open_session");
         let client_id = channel.id();
         let upstream = self.connect_target().await?;
-        // One timer task per connection: the first channel starts it, later channels reuse it.
         if !self.timer_started.swap(true, Ordering::Relaxed)
             && let Some(target) = &self.target
         {

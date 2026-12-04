@@ -16,7 +16,6 @@ pub struct Client {
     token_provider: Arc<TokenProvider>,
 }
 
-/// One read of a session's hibernation deadline. A `None` is a timestamp data-services could not use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionDeadline {
     pub remaining: Option<Duration>,
@@ -24,7 +23,6 @@ pub struct SessionDeadline {
     pub alive: bool,
 }
 
-/// A data-services call that failed. `SessionGone` is final; `Failed` is retried next window.
 #[derive(Debug)]
 pub enum SessionError {
     SessionGone,
@@ -33,7 +31,6 @@ pub enum SessionError {
 
 pub type SessionResult<T> = std::result::Result<T, SessionError>;
 
-/// What the timer needs from the data-services client, so tests can fake it.
 /// Written with explicit `impl Future + Send` because `async fn` bounds cannot
 /// prove `Send` for `tokio::spawn`.
 pub(crate) trait SessionClient: Send + Sync {
@@ -57,7 +54,6 @@ struct SessionStatus {
     will_hibernate_at: Option<String>,
 }
 
-/// A timestamp data-services could not use is a `None`, never an error.
 fn parse_timestamp(value: Option<String>) -> Option<jiff::Timestamp> {
     value.and_then(|s| s.parse::<jiff::Timestamp>().ok())
 }
@@ -149,7 +145,6 @@ impl Client {
         Ok(success)
     }
 
-    /// Records user input on the session. Only 2xx counts as a touch.
     pub async fn touch_session(&self, session: &str) -> SessionResult<()> {
         let url = make_url(&self.data_services_url, ["sessions", session])
             .map_err(SessionError::Failed)?;
@@ -172,7 +167,6 @@ impl Client {
         }
     }
 
-    /// Reads how long the session has until hibernation. A 404 means it is gone.
     pub async fn session_deadline(&self, session: &str) -> SessionResult<SessionDeadline> {
         let url = make_url(&self.data_services_url, ["sessions", session])
             .map_err(SessionError::Failed)?;
@@ -209,7 +203,6 @@ impl Client {
         })
     }
 
-    /// Sends a request with the service token, refreshing and retrying once on 401.
     async fn with_token<F>(&self, build: F) -> SessionResult<reqwest::Response>
     where
         F: Fn(&str) -> reqwest::RequestBuilder,
