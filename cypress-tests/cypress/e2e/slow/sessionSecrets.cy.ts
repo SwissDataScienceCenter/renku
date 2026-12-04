@@ -110,9 +110,7 @@ describe("Slow Session Secrets", () => {
 
     // Verify the secret file exists and contains the correct value
     cy.url().then((url) => {
-      executeInSession(url, `cat /secrets/${secretFilename}`).then((output) => {
-        expect(output).to.contain(secretValue);
-      });
+      executeInSession(url, `cat /secrets/${secretFilename}`).should('contain', secretValue)
     });
   });
 
@@ -154,9 +152,7 @@ describe("Slow Session Secrets", () => {
 
     // Verify the secret file exists and contains the correct value
     cy.url().then((url) => {
-      executeInSession(url, `cat /secrets/${secretFilename}`).then((output) => {
-        expect(output).to.contain(secretValue);
-      });
+      executeInSession(url, `cat /secrets/${secretFilename}`).should('contain', secretValue)
     });
   });
 
@@ -223,16 +219,10 @@ describe("Slow Session Secrets", () => {
     // Verify both secret files exist and contain the correct value
     cy.url().then((url) => {
       // Verify first secret file
-      executeInSession(url, `cat /secrets/${secretFilename}`).then((output) => {
-        expect(output).to.contain(secretValue);
-      });
+      executeInSession(url, `cat /secrets/${secretFilename}`).should('contain', secretValue)
 
       // Verify second secret file has the same value as the first
-      executeInSession(url, `cat /secrets/${copiedSecretFilename}`).then(
-        (output) => {
-          expect(output).to.contain(secretValue);
-        },
-      );
+      executeInSession(url, `cat /secrets/${copiedSecretFilename}`).should('contain', secretValue)
     });
   });
 

@@ -1,11 +1,22 @@
 import { defineConfig } from "cypress";
 import { TIMEOUTS } from "./config";
+import { execFileSync, execSync } from 'child_process'
 
 export default defineConfig({
   e2e: {
     // ? If we try to set up `baseUrl` here, process.env.BASE_URL isn't available
     specPattern: "cypress/e2e/**/*.{js,jsx,ts,tsx}",
     setupNodeEvents(on, config) {
+      on('task',{
+        kubectl(args: {namespace:string; podName: string; command: string}) {
+          const {namespace, podName, command} = args
+          const output = execSync(`kubectl exec --namespace ${namespace} ${podName} -- ${command}`, {
+            stdio: 'pipe',
+            encoding: 'utf-8',
+          })
+          return output.trim()
+        }
+      })
       return {
         ...config,
         baseUrl: config.expose.BASE_URL || "https://dev.renku.ch",
