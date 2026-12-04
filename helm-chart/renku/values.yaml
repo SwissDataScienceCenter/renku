@@ -162,6 +162,45 @@ global:
     # Set to true to install csi-rclone alongside renku
     # Make sure to configure the csi-rclone section below correctly in that case.
     install: false
+  ## Outgoing HTTP proxy, for clusters that can only reach the internet
+  ## (including an external Keycloak) through an HTTP proxy.
+  ## When enabled, every Renku container gets HTTP_PROXY, HTTPS_PROXY and NO_PROXY
+  ## (upper and lower case), the UI server additionally gets NODE_USE_ENV_PROXY=1,
+  ## and the bundled Keycloak gets the same variables through keycloakx.extraEnv.
+  ## NOTE: if you override keycloakx.extraEnv, re-add the line
+  ##   {{- include "renku.proxy.env.keycloak" . }}
+  ## to it, otherwise Keycloak will not use the proxy.
+  ## The proxy settings are also passed to the data service for user sessions
+  ## (NB_SESSIONS__PROXY__*).
+  proxy:
+    enabled: false
+    ## Proxy URL used for http:// requests, e.g. http://proxy.example.ch:3128
+    ## Authenticated proxies (user:password in the URL) are not supported.
+    httpProxy: ""
+    ## Proxy URL used for https:// requests. Defaults to httpProxy when empty.
+    httpsProxy: ""
+    ## Extra hosts that bypass the proxy, appended to the defaults computed by
+    ## the chart: localhost, 127.0.0.1, .svc, .cluster.local, the Kubernetes API,
+    ## the release and sessions namespaces and the short names of all Services in
+    ## this chart.
+    ## Use host names or domain suffixes (.example.ch); CIDR ranges are ignored by
+    ## some clients (Python httpx).
+    ## The Renku domain is NOT bypassed by default, so traffic to Renku's own
+    ## public URL (including the bundled Keycloak) goes through the proxy. If the
+    ## public URL is reachable directly from inside the cluster, add it here.
+    ## While the proxy is enabled, the UI server calls the gateway through its
+    ## in-cluster Service instead of the public URL.
+    noProxy: []
+    # - internal-registry.example.ch
+    # - .internal.example.ch
+    networkPolicy:
+      ## NetworkPolicies cannot target host names. If the session egress policy
+      ## (networkPolicies.sessions.egress) blocks the proxy, e.g. because the proxy
+      ## has a private IP, set its IP range and port here to allow sessions to
+      ## reach it.
+      cidr: ""
+      # cidr: 10.1.2.3/32
+      port: 3128
 ## Ingress configuration
 ## See: https://kubernetes.io/docs/concepts/services-networking/ingress/
 ingress:
@@ -329,6 +368,8 @@ keycloakx:
         -Djgroups.dns.query={{ include "keycloak.fullname" . }}-headless
     - name: KC_DB_POOL_MAX_SIZE
       value: "10"
+    {{- /* Outgoing HTTP proxy, see global.proxy. Keep this line if you override extraEnv. */}}
+    {{- include "renku.proxy.env.keycloak" . }}
   command:
     - "/opt/keycloak/bin/kc.sh"
     - "start"
@@ -682,7 +723,7 @@ ui:
     replicaCount: 1
     image:
       repository: renku/renku-ui
-      tag: "4.36.1"
+      tag: "4.38.1"
       pullPolicy: IfNotPresent
       ## Optionally specify an array of imagePullSecrets.
       ## Secrets must be manually created in the namespace.
@@ -881,7 +922,7 @@ ui:
     keepCookies: []
     image:
       repository: renku/renku-ui-server
-      tag: "4.36.1"
+      tag: "4.38.1"
       pullPolicy: IfNotPresent
     imagePullSecrets: []
     nameOverride: ""
@@ -1125,14 +1166,14 @@ notebooks:
   gitHttpsProxy:
     image:
       name: renku/sidecars
-      tag: "0.32.0"
+      tag: "0.33.0"
     args: ["gitproxy", "proxy"]
     port: 65480
     healthPort: 65481
   gitClone:
     image:
       name: renku/cloner
-      tag: "0.32.0"
+      tag: "0.33.0"
   service:
     type: ClusterIP
     port: 80
@@ -1224,7 +1265,7 @@ gateway:
   secretKey:
   image:
     repository: renku/renku-gateway
-    tag: "1.10.6"
+    tag: "1.10.7"
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
@@ -1316,12 +1357,12 @@ dataService:
     existingPriorityClass: ""
   image:
     repository: renku/renku-data-service
-    tag: "0.89.1"
+    tag: "0.92.0"
     pullPolicy: IfNotPresent
   k8sWatcher:
     image:
       repository: renku/data-service-k8s-watcher
-      tag: "0.89.1"
+      tag: "0.92.0"
       pullPolicy: IfNotPresent
     resources: {}
     sentry:
@@ -1332,7 +1373,7 @@ dataService:
   dataTasks:
     image:
       repository: renku/data-service-data-tasks
-      tag: "0.89.1"
+      tag: "0.92.0"
       pullPolicy: IfNotPresent
     resources: {}
     enableResourceRequestTracking: false
@@ -1389,16 +1430,16 @@ dataService:
       registries: ""
 
     ## The builder image (see https://buildpacks.io/docs/for-platform-operators/concepts/builder/)
-    builderImage: "ghcr.io/swissdatasciencecenter/renku-frontend-buildpacks/selector:0.12.3"
+    builderImage: "ghcr.io/swissdatasciencecenter/renku-frontend-buildpacks/selector:0.12.4"
     ## The run image (see https://buildpacks.io/docs/for-platform-operators/concepts/base-images/)
-    runImage: "ghcr.io/swissdatasciencecenter/renku-frontend-buildpacks/run-image:0.12.3"
+    runImage: "ghcr.io/swissdatasciencecenter/renku-frontend-buildpacks/run-image:0.12.4"
     ## The name of the BuildStrategy to use for image builds.
     strategyName: renku-buildpacks-v3
     ## Configuration overrides for specific target platforms
     platformOverrides: {}
       # linux/arm64:
-      #   builderImage: "ghcr.io/swissdatasciencecenter/renku-frontend-buildpacks/cuda-selector:0.12.3"
-      #   runImage: "ghcr.io/swissdatasciencecenter/renku-frontend-buildpacks/cuda-run-image:0.12.3"
+      #   builderImage: "ghcr.io/swissdatasciencecenter/renku-frontend-buildpacks/cuda-selector:0.12.4"
+      #   runImage: "ghcr.io/swissdatasciencecenter/renku-frontend-buildpacks/cuda-run-image:0.12.4"
       #   strategyName: renku-buildpacks-v3
       #   nodeSelector:
       #     kubernetes.io/arch: arm64
@@ -1571,7 +1612,7 @@ authz:
 secretsStorage:
   image:
     repository: renku/secrets-storage
-    tag: "0.89.1"
+    tag: "0.92.0"
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP

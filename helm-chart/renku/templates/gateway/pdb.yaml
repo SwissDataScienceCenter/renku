@@ -4,13 +4,12 @@ kind: PodDisruptionBudget
 metadata:
   name: {{ template "renku.fullname" . }}-gateway
   labels:
-    app.kubernetes.io/name: {{ template "renku.name" . }}-gateway
+    app.kubernetes.io/name: {{ template "gateway.name" . }}
     {{- include "gateway.labels" . | nindent 4 }}
 spec:
   maxUnavailable: 50%
   selector:
     matchLabels:
-      app: {{ template "renku.name" . }}-gateway
+      app: {{ template "gateway.name" . }}
       release: {{ .Release.Name }}
 {{- end }}
-

@@ -4,7 +4,7 @@ kind: Service
 metadata:
   name: {{ template "renku.fullname" . }}-gateway
   labels:
-    app.kubernetes.io/name: {{ template "renku.name" . }}-gateway
+    app.kubernetes.io/name: {{ template "gateway.name" . }}
     {{- include "gateway.labels" . | nindent 4 }}
 spec:
   type: {{ .Values.gateway.service.type }}
