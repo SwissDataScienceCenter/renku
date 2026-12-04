@@ -26,7 +26,6 @@ pub async fn serve_proxy(settings: &Settings) -> Result<()> {
         &settings.data_services_timeout,
     )?);
     let client = Client::new(
-        &settings.secret_service_url,
         &settings.data_services_url,
         token_provider,
         &settings.data_services_timeout,
@@ -721,13 +720,7 @@ fn test_handler() -> ProxyServer {
         )
         .unwrap(),
     );
-    let client = Client::new(
-        "http://127.0.0.1:1",
-        "http://127.0.0.1:1",
-        provider,
-        &Duration::from_secs(1),
-    )
-    .unwrap();
+    let client = Client::new("http://127.0.0.1:1", provider, &Duration::from_secs(1)).unwrap();
     ProxyServer::new(client)
 }
 

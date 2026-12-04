@@ -56,9 +56,7 @@ struct Cli {
     #[arg(long, env = "RENKU_SSH_PROXY_TARGET_USER")]
     target_user: Option<String>,
 
-    #[arg(long, env = "RENKU_SSH_PROXY_SECRET_SERVICE_URL")]
-    secret_service_url: Option<String>,
-
+    /// Keycloak base URL, e.g. https://keycloak.example.com/auth/
     #[arg(long, env = "RENKU_SSH_PROXY_KEYCLOAK_URL")]
     keycloak_url: Option<String>,
 
@@ -104,7 +102,6 @@ struct FileConfig {
     target_port: Option<u16>,
     target_user: Option<String>,
     inactivity_timeout: Option<HumanDuration>,
-    secret_service_url: Option<String>,
     keycloak_url: Option<String>,
     keycloak_realm: Option<String>,
     keycloak_client_id: Option<String>,
@@ -125,7 +122,6 @@ impl Default for FileConfig {
             target_port: Some(80),
             target_user: Some("renku".to_string()),
             inactivity_timeout: Some(HumanDuration(Duration::from_mins(30))),
-            secret_service_url: None,
             keycloak_url: None,
             keycloak_realm: None,
             keycloak_client_id: None,
@@ -201,7 +197,6 @@ pub struct Settings {
     pub log_level: Verbosity,
     pub ssh_server_config: Arc<SshServerConfig>,
     pub target: Target,
-    pub secret_service_url: String,
     pub data_services_timeout: Duration,
     pub keycloak: KeycloakSettings,
     pub data_services_url: String,
@@ -318,13 +313,6 @@ impl Settings {
             expected_host_key: Some(session_host_key),
             auth_key: None,
         };
-        let secret_service_url = cli
-            .secret_service_url
-            .or(file.secret_service_url)
-            .ok_or_eyre("missing `secret_service_url`")
-            .suggestion(
-                "pass --secret-service-url or set `secret_service_url` in the config file",
-            )?;
 
         let data_services_timeout = cli
             .data_services_timeout
@@ -339,7 +327,6 @@ impl Settings {
             log_level,
             ssh_server_config,
             target,
-            secret_service_url,
             data_services_timeout,
             keycloak,
             data_services_url,
