@@ -174,7 +174,6 @@ impl ProxyHandler {
         Ok(())
     }
 
-    /// Notifies `activity_notify` when the presence window reopens (at most once per window).
     fn touch(&self) {
         // A poison means a panic unwound through this per-connection lock, which nothing
         // guarded here can cause: a poison is a bug, so fail loudly rather than hide it.

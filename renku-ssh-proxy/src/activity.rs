@@ -2,7 +2,6 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-/// Presence window: input within this window means the connection is active.
 pub(crate) const REFRESH_WINDOW: Duration = Duration::from_secs(5 * 60);
 
 /// Client input on one connection. Counts as presence: data on any channel,
@@ -26,8 +25,7 @@ impl Activity {
         self.last_input.is_some_and(|at| at.elapsed() < window)
     }
 
-    /// The instant the activity window closes after the last input; `None` with no input.
-    #[allow(dead_code)] // no non-test caller yet
+    #[allow(dead_code)]
     pub(crate) fn idle_at(&self, window: Duration) -> Option<Instant> {
         self.last_input.map(|at| at + window)
     }
