@@ -87,7 +87,7 @@ impl TokenProvider {
         self.token_or_refresh("").await
     }
 
-    pub async fn refresh(&self, rejected: &str) -> Result<String> {
+    pub(crate) async fn refresh(&self, rejected: &str) -> Result<String> {
         self.token_or_refresh(rejected).await
     }
 
