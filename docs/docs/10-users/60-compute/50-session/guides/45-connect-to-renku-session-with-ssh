@@ -43,29 +43,43 @@ global environments and custom-image environments are not supported yet.
    ![image.png](./connect-to-renku-session-with-ssh-10.png)
    </p>
 
-## 2. Create a SSH session launcher and start it
+## 2. Create a SSH session launcher
 
 Create a session launcher from a code-based environment, and select **ssh** as front end.
    <p class="image-container-l">
    ![image.png](./connect-to-renku-session-with-ssh-20.png)
    </p>
 
-Start the session in the UI and you copy the **session name** that appears in RenkuLab.
-   <p class="image-container-l">
-   ![image.png](./connect-to-renku-session-with-ssh-30.png)
-   </p>
+## 3. Launch the session and connect from your terminal
 
+Launch the session and obtain the **session name**. You can do it either:
 
-## 3. Connect from your terminal
+**Via the UI:**
+
+<p class="image-container-l">
+![image.png](./connect-to-renku-session-with-ssh-30.png)
+</p>
+
+**Or alternatively, via the Renku CLI:**
+
+```bash
+rnk session start --launcher <launcher-id>
+rnk session list
+```
+
+Open your terminal and SSH into your session:
 
 ```bash
 ssh <session-name>@ssh.<renku-domain>
 ```
 
+where:
+
 - `<session-name>` is the name of your running session.
-- `<renku-domain>` is the domain of your RenkuLab deployment. For
-  `renkulab.io` the host is `ssh.renkulab.io`.
+- `<renku-domain>` is the domain of your RenkuLab deployment. For `renkulab.io`, the host is `ssh.renkulab.io`.
+
 The first time you connect, SSH asks you to confirm the host key. Type `yes`.
+
 To leave the session, type `exit`.
 
 ### Optional: add a shortcut to your SSH config
