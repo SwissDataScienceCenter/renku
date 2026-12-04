@@ -1491,6 +1491,10 @@ sshProxy:
   ##    It is also possible that a host key has just been changed.
   openSshHostKey:
   keycloak:
+    ## Keycloak URL for the proxy. Empty uses the public URL.
+    ## Set it only when the cluster cannot reach the public URL, for example
+    ## when it cannot hairpin to its own ingress.
+    url:
     ## With an external Keycloak (keycloakx.enabled=false) the init-realm job does
     ## not run: create the "ssh-proxy" client and its realm role by hand.
     clientSecret:

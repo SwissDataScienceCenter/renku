@@ -83,7 +83,7 @@ spec:
             - name: RENKU_SSH_PROXY_DATA_SERVICES_URL
               value: {{ printf "http://%s-data-service/api/data" (include "renku.fullname" .) | quote }}
             - name: RENKU_SSH_PROXY_KEYCLOAK_URL
-              value: {{ include "renku.keycloakUrl" . | quote }}
+              value: {{ .Values.sshProxy.keycloak.url | default (include "renku.keycloakUrl" .) | quote }}
             - name: RENKU_SSH_PROXY_KEYCLOAK_REALM
               value: {{ include "renku.keycloak.realm" . | quote }}
             - name: RENKU_SSH_PROXY_KEYCLOAK_CLIENT_ID

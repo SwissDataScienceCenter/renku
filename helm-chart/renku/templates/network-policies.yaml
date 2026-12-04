@@ -797,6 +797,16 @@ spec:
     {{- with .Values.networkPolicies.sshProxy.egress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
+    {{- if .Values.sshProxy.keycloak.url }}
+    - to:
+        # The URL override can point at the bundled Keycloak.
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: keycloakx
+      ports:
+        - protocol: TCP
+          port: http
+    {{- end }}
     - to:
         # Access needed to authorize sessions (internal secret service).
         - podSelector:
