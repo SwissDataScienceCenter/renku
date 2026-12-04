@@ -190,9 +190,6 @@ networkPolicies:
   ## List of namespaces that should be allowed all ingress to all services
   allowAllIngressFromNamespaces: []
   sshProxy:
-    ## Egress rules for the SSH proxy. On top of these it reaches Keycloak on its
-    ## public URL, data-services, the secret service and sessions through rules
-    ## hardcoded in the chart.
     egress:
       - to:
           # DNS resolution
@@ -1494,8 +1491,6 @@ sshProxy:
   ##    It is also possible that a host key has just been changed.
   openSshHostKey:
   keycloak:
-    ## The "ssh-proxy" Keycloak client secret. If empty, a random one is
-    ## generated on first install and reused on later upgrades.
     ## With an external Keycloak (keycloakx.enabled=false) the init-realm job does
     ## not run: create the "ssh-proxy" client and its realm role by hand.
     clientSecret:

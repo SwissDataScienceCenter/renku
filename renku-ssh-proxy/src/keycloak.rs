@@ -1,5 +1,3 @@
-//! Module for obtaining Keycloak access tokens.
-
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use form_urlencoded::Serializer;
@@ -13,7 +11,6 @@ use wiremock::matchers::{body_string_contains, method, path};
 #[cfg(test)]
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-/// Keycloak client-credentials settings.
 pub struct KeycloakSettings {
     pub url: String,
     pub realm: String,
@@ -32,7 +29,6 @@ impl fmt::Debug for KeycloakSettings {
     }
 }
 
-/// Minimum remaining lifetime before a cached token is refreshed.
 const REFRESH_MARGIN: Duration = Duration::from_secs(30);
 const FETCH_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
 const DEFAULT_EXPIRES_IN: u64 = 60;
@@ -48,7 +44,6 @@ struct TokenResponse {
     expires_in: Option<u64>,
 }
 
-/// Obtains and caches Keycloak access tokens via the client-credentials grant.
 pub struct TokenProvider {
     client: reqwest::Client,
     token_url: Url,
@@ -88,19 +83,15 @@ impl TokenProvider {
         })
     }
 
-    /// Returns a valid access token, using the cache when it has enough life left.
     pub async fn token(&self) -> Result<String> {
         self.token_or_refresh("").await
     }
 
-    /// Replaces a token the server rejected, reusing a newer token when another
-    /// caller has already fetched one.
     pub async fn refresh(&self, rejected: &str) -> Result<String> {
         self.token_or_refresh(rejected).await
     }
 
     async fn token_or_refresh(&self, rejected: &str) -> Result<String> {
-        // One fetch at a time, so concurrent callers share the first result.
         let mut last_failure = self.refresh_lock.lock().await;
         if let Some(cached) = self.cache.read().await.as_ref()
             && cached.access_token != rejected
@@ -248,8 +239,6 @@ async fn test_token_fetch_retries_after_failure_backoff() {
 #[tokio::test]
 async fn test_concurrent_forced_refresh_fetches_one_token() {
     let server = MockServer::start().await;
-    // Two mocks with the same matcher: the first must be exhausted after one use,
-    // or it answers both requests and the replacement is never served.
     token_mock_with(300, "first")
         .up_to_n_times(1)
         .mount(&server)

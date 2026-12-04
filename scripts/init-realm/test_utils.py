@@ -1,5 +1,3 @@
-"""Unit checks for the Keycloak client bootstrap helpers."""
-
 import os
 import unittest
 from unittest import mock

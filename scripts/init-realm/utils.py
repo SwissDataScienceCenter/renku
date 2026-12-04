@@ -96,7 +96,6 @@ class OIDCClient:
     client_extra_web_origins: List[str] = field(default_factory=list)
     client_extra_redirect_uris: List[str] = field(default_factory=list)
     direct_access_grants_enabled: Optional[bool] = None
-    """Whether the client supports the direct access (password) grant. None leaves Keycloak's default."""
 
     def __post_init__(self):
         self.base_url = self.base_url.rstrip("/")

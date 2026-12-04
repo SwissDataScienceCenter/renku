@@ -406,7 +406,6 @@ alertmanager_webhook_realm_role_payload = {
 }
 keycloak_admin.create_realm_role(alertmanager_webhook_realm_role_payload, skip_exists=True)
 
-# Create ssh-proxy realm role
 logging.info("Creating ssh-proxy realm role, skipping if it already exists...")
 ssh_proxy_realm_role_payload = {
     "name": "ssh-proxy",

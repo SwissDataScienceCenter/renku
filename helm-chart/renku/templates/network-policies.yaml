@@ -818,7 +818,6 @@ spec:
           # ssh sessions listen on Session.Port (data-services BUILD_PORT = 8888)
           port: 8888
     - to:
-        # The internal session deadline route.
         - podSelector:
             matchLabels:
               app: renku-data-service
