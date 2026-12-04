@@ -187,10 +187,9 @@ export function executeInSession(
 ): Cypress.Chainable<string> {
   const namespace = getK8sNamespace(url);
   const podName = getPodName(url);
-
-  return cy
-    .exec(`kubectl exec --namespace ${namespace} ${podName} -- ${command}`, {
-      timeout: TIMEOUTS.long,
-    })
-    .then((result) => result.stdout.trim());
+  return cy.task(
+    "kubectl",
+    { namespace, podName, command },
+    { timeout: TIMEOUTS.long },
+  );
 }
