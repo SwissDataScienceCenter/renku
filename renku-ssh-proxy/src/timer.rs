@@ -4,10 +4,10 @@ use crate::warning::{TimerAction, WARN_LEAD, decide, warning_line};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 pub(crate) const DISCONNECT_REASON: &str = "Session paused due to inactivity";
 
@@ -21,10 +21,12 @@ pub(crate) fn spawn_timer<C: SessionClient + 'static, A: SessionAlerts + 'static
     session: String,
     activity: Arc<Mutex<Activity>>,
     notify: Arc<Notify>,
-    alive: Arc<AtomicBool>,
+    connection: CancellationToken,
     alerts: Arc<A>,
 ) {
-    tokio::spawn(run_timer(client, session, activity, notify, alive, alerts));
+    tokio::spawn(run_timer(
+        client, session, activity, notify, connection, alerts,
+    ));
 }
 
 pub(crate) async fn run_timer<C: SessionClient, A: SessionAlerts>(
@@ -32,7 +34,7 @@ pub(crate) async fn run_timer<C: SessionClient, A: SessionAlerts>(
     session: String,
     activity: Arc<Mutex<Activity>>,
     notify: Arc<Notify>,
-    alive: Arc<AtomicBool>,
+    connection: CancellationToken,
     alerts: Arc<A>,
 ) {
     // `(read_at, deadline)` from the last successful read, so its remaining time can age.
@@ -42,31 +44,34 @@ pub(crate) async fn run_timer<C: SessionClient, A: SessionAlerts>(
     loop {
         let (wake_active, idle_at) = {
             let guard = activity.lock().expect("activity mutex poisoned");
-            (
-                guard.is_active(REFRESH_WINDOW),
-                guard.idle_at(REFRESH_WINDOW),
-            )
+            (guard.is_recent(), guard.recent_until())
         };
-        match next_wake(
+        let wake = next_wake(
             last_read.as_ref(),
             last_touch,
             idle_at,
             retry_at,
             wake_active,
-        ) {
-            Some(wake) => {
-                let _ = tokio::time::timeout_at(wake, notify.notified()).await;
+        );
+        let woken = async {
+            match wake {
+                Some(wake) => {
+                    let _ = tokio::time::timeout_at(wake, notify.notified()).await;
+                }
+                None => notify.notified().await,
             }
-            None => notify.notified().await,
-        }
-        if !alive.load(Ordering::Relaxed) {
-            return;
+        };
+        tokio::select! {
+            // Checked first so a closed connection wins over a wake-up that is also ready.
+            biased;
+            () = connection.cancelled() => return,
+            () = woken => {}
         }
         let now = Instant::now();
         let active = activity
             .lock()
             .expect("activity mutex poisoned")
-            .is_active(REFRESH_WINDOW);
+            .is_recent();
 
         if active {
             if last_touch.is_none_or(|at| now.duration_since(at) >= REFRESH_WINDOW) {
@@ -96,9 +101,9 @@ pub(crate) async fn run_timer<C: SessionClient, A: SessionAlerts>(
                     Ok(deadline) => {
                         log::info!(
                             "Session {session} idle: {:?} until hibernation",
-                            deadline.remaining
+                            deadline.time_to_hibernation
                         );
-                        let alive_now = deadline.alive;
+                        let alive_now = deadline.is_active;
                         last_read = Some((Instant::now(), deadline));
                         retry_at = None;
                         if !alive_now {
@@ -121,7 +126,7 @@ pub(crate) async fn run_timer<C: SessionClient, A: SessionAlerts>(
         let active = activity
             .lock()
             .expect("activity mutex poisoned")
-            .is_active(REFRESH_WINDOW);
+            .is_recent();
         match decide(active, remaining(last_read.as_ref(), now)) {
             TimerAction::Reset => {
                 last_read = None;
@@ -135,17 +140,17 @@ pub(crate) async fn run_timer<C: SessionClient, A: SessionAlerts>(
             TimerAction::RecheckAndClose => {
                 match client.session_deadline(&session).await {
                     Ok(deadline) => {
-                        if !alive.load(Ordering::Relaxed) {
+                        if connection.is_cancelled() {
                             return;
                         }
-                        if !deadline.alive {
+                        if !deadline.is_active {
                             return;
                         }
-                        let due = deadline.remaining == Some(Duration::ZERO);
+                        let due = deadline.time_to_hibernation == Some(Duration::ZERO);
                         let inactive = !activity
                             .lock()
                             .expect("activity mutex poisoned")
-                            .is_active(REFRESH_WINDOW);
+                            .is_recent();
                         if due && inactive {
                             alerts.disconnect(DISCONNECT_REASON).await;
                             return;
@@ -174,7 +179,7 @@ pub(crate) async fn run_timer<C: SessionClient, A: SessionAlerts>(
 fn remaining(last_read: Option<&(Instant, SessionDeadline)>, now: Instant) -> Option<Duration> {
     let (read_at, deadline) = last_read?;
     deadline
-        .remaining
+        .time_to_hibernation
         .map(|left| left.saturating_sub(now.duration_since(*read_at)))
 }
 
@@ -195,7 +200,7 @@ fn next_wake(
             wake = Some(wake.map_or(candidate, |current| current.min(candidate)));
         }
     } else if let Some((read_at, deadline)) = last_read {
-        if let Some(left) = deadline.remaining {
+        if let Some(left) = deadline.time_to_hibernation {
             let warn_at = *read_at + left.saturating_sub(WARN_LEAD);
             if warn_at > now {
                 wake = Some(wake.map_or(warn_at, |current| current.min(warn_at)));
@@ -224,7 +229,7 @@ mod tests {
     use crate::data_services::{SessionClient, SessionDeadline, SessionError, SessionResult};
     use color_eyre::eyre::eyre;
     use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::sync::Notify;
@@ -312,16 +317,16 @@ mod tests {
                     .unwrap_or(Scripted::Ok)
                 {
                     Scripted::Ok => Ok(SessionDeadline {
-                        remaining: Some(20 * MIN),
-                        alive: true,
+                        time_to_hibernation: Some(20 * MIN),
+                        is_active: true,
                     }),
                     Scripted::Deadline(remaining) => Ok(SessionDeadline {
-                        remaining,
-                        alive: true,
+                        time_to_hibernation: remaining,
+                        is_active: true,
                     }),
                     Scripted::NotAlive => Ok(SessionDeadline {
-                        remaining: Some(Duration::ZERO),
-                        alive: false,
+                        time_to_hibernation: Some(Duration::ZERO),
+                        is_active: false,
                     }),
                     Scripted::Gone => Err(SessionError::SessionGone),
                     Scripted::Failed => Err(SessionError::Failed(eyre!("read failed"))),
@@ -373,7 +378,7 @@ mod tests {
         fake: Arc<FakeClient>,
         activity: Arc<Mutex<Activity>>,
         notify: Arc<Notify>,
-        alive: Arc<AtomicBool>,
+        connection: CancellationToken,
         alerts: Arc<FakeAlerts>,
         handle: JoinHandle<()>,
     }
@@ -383,21 +388,21 @@ mod tests {
             let fake = FakeClient::new();
             let activity = Arc::new(Mutex::new(Activity::default()));
             let notify = Arc::new(Notify::new());
-            let alive = Arc::new(AtomicBool::new(true));
+            let connection = CancellationToken::new();
             let alerts = Arc::new(FakeAlerts::default());
             let handle = tokio::spawn(run_timer(
                 fake.clone(),
                 "s1".to_string(),
                 activity.clone(),
                 notify.clone(),
-                alive.clone(),
+                connection.clone(),
                 alerts.clone(),
             ));
             Timer {
                 fake,
                 activity,
                 notify,
-                alive,
+                connection,
                 alerts,
                 handle,
             }
@@ -406,7 +411,7 @@ mod tests {
         async fn input(&self) {
             let reopened = {
                 let mut activity = self.activity.lock().unwrap();
-                let reopened = !activity.is_active(REFRESH_WINDOW);
+                let reopened = !activity.is_recent();
                 activity.touch();
                 reopened
             };
@@ -556,8 +561,7 @@ mod tests {
     async fn test_exits_when_connection_drops() {
         let timer = Timer::start().await;
         timer.wait(Duration::ZERO).await;
-        timer.alive.store(false, Ordering::Relaxed);
-        timer.notify.notify_one();
+        timer.connection.cancel();
         tokio::task::yield_now().await;
         assert!(timer.handle.is_finished());
         assert_eq!(timer.fake.reads(), 1, "only the read at connection start");

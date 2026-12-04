@@ -13,20 +13,25 @@ pub(crate) const REFRESH_WINDOW: Duration = Duration::from_secs(5 * 60);
 /// constructor), so this list is the contract.
 #[derive(Debug, Default)]
 pub(crate) struct Activity {
-    last_input: Option<Instant>,
+    occured_at: Option<Instant>,
 }
 
 impl Activity {
+    // Indicates that new activity occured right now.
     pub(crate) fn touch(&mut self) {
-        self.last_input = Some(Instant::now());
+        self.occured_at = Some(Instant::now());
     }
 
-    pub(crate) fn is_active(&self, window: Duration) -> bool {
-        self.last_input.is_some_and(|at| at.elapsed() < window)
+    // Did the activity occur recently enough - before the refresh window.
+    // If there is no activity, false is returned.
+    pub(crate) fn is_recent(&self) -> bool {
+        self.recent_until()
+            .is_some_and(|until| Instant::now() < until)
     }
 
-    pub(crate) fn idle_at(&self, window: Duration) -> Option<Instant> {
-        self.last_input.map(|at| at + window)
+    // For how long will the activity remain recent.
+    pub(crate) fn recent_until(&self) -> Option<Instant> {
+        self.occured_at.map(|at| at + REFRESH_WINDOW)
     }
 }
 
@@ -57,38 +62,32 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_window_boundary() {
         let mut activity = Activity::default();
-        assert!(!activity.is_active(REFRESH_WINDOW), "no input is inactive");
+        assert!(!activity.is_recent(), "no input is inactive");
         activity.touch();
-        assert!(activity.is_active(REFRESH_WINDOW));
+        assert!(activity.is_recent());
         tokio::time::advance(REFRESH_WINDOW - Duration::from_secs(1)).await;
-        assert!(activity.is_active(REFRESH_WINDOW));
+        assert!(activity.is_recent());
         tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(
-            !activity.is_active(REFRESH_WINDOW),
-            "exactly one window old is inactive"
-        );
+        assert!(!activity.is_recent(), "exactly one window old is inactive");
     }
 
     #[tokio::test(start_paused = true)]
     async fn test_touch_only_records() {
         let mut activity = Activity::default();
         activity.touch();
-        assert!(activity.is_active(REFRESH_WINDOW), "input opens the window");
+        assert!(activity.is_recent(), "input opens the window");
         tokio::time::advance(REFRESH_WINDOW).await;
-        assert!(
-            !activity.is_active(REFRESH_WINDOW),
-            "a window later it is closed"
-        );
+        assert!(!activity.is_recent(), "a window later it is closed");
         activity.touch();
-        assert!(activity.is_active(REFRESH_WINDOW), "input reopens it");
+        assert!(activity.is_recent(), "input reopens it");
     }
 
     #[tokio::test(start_paused = true)]
     async fn test_idle_at_is_one_window_after_the_input() {
         let mut activity = Activity::default();
-        assert_eq!(activity.idle_at(REFRESH_WINDOW), None, "never touched");
+        assert_eq!(activity.recent_until(), None, "never touched");
         activity.touch();
-        let idle_at = activity.idle_at(REFRESH_WINDOW).unwrap();
+        let idle_at = activity.recent_until().unwrap();
         tokio::time::advance(REFRESH_WINDOW).await;
         assert_eq!(tokio::time::Instant::now(), idle_at);
     }

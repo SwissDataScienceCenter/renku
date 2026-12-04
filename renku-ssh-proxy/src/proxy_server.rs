@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::Settings;
-use crate::activity::{Activity, REFRESH_WINDOW};
+use crate::activity::Activity;
+#[cfg(test)]
+use crate::activity::REFRESH_WINDOW;
 use crate::data_services::Client;
 use color_eyre::eyre::{OptionExt, Result};
 use russh::keys::ssh_key::{HashAlg, PublicKey};
@@ -17,6 +19,7 @@ use russh::{client, server};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 /// Creates and runs a proxy server
 pub async fn serve_proxy(settings: &Settings) -> Result<()> {
@@ -140,7 +143,8 @@ pub struct ProxyHandler {
     auth_key: Option<Arc<PrivateKey>>,
     activity: Arc<Mutex<Activity>>,
     activity_notify: Arc<Notify>,
-    alive: Arc<AtomicBool>,
+    // Used to shut down the background activity tracking when the SSH connection is closed.
+    connection: CancellationToken,
     timer_started: Arc<AtomicBool>,
     shell_channels: Arc<Mutex<Vec<ChannelId>>>,
 }
@@ -155,7 +159,7 @@ impl ProxyHandler {
             auth_key: None,
             activity: Arc::new(Mutex::new(Activity::default())),
             activity_notify: Arc::new(Notify::new()),
-            alive: Arc::new(AtomicBool::new(true)),
+            connection: CancellationToken::new(),
             timer_started: Arc::new(AtomicBool::new(false)),
             shell_channels: Arc::new(Mutex::new(Vec::new())),
         }
@@ -249,7 +253,7 @@ impl ProxyHandler {
         // A poison means a panic unwound through this per-connection lock, which nothing
         // guarded here can cause: a poison is a bug, so fail loudly rather than hide it.
         let mut activity = self.activity.lock().expect("activity mutex poisoned");
-        let reopened = !activity.is_active(REFRESH_WINDOW);
+        let reopened = !activity.is_recent();
         activity.touch();
         drop(activity);
         if reopened {
@@ -271,7 +275,7 @@ impl ProxyHandler {
             target.host.clone(),
             self.activity.clone(),
             self.activity_notify.clone(),
-            self.alive.clone(),
+            self.connection.clone(),
             Arc::new(ClientAlerts {
                 handle: session.handle(),
                 channels: self.shell_channels(),
@@ -633,7 +637,7 @@ impl server::Server for ProxyHandler {
         let mut client = self.clone();
         client.activity = Arc::new(Mutex::new(Activity::default()));
         client.activity_notify = Arc::new(Notify::new());
-        client.alive = Arc::new(AtomicBool::new(true));
+        client.connection = CancellationToken::new();
         client.timer_started = Arc::new(AtomicBool::new(false));
         client.shell_channels = Arc::new(Mutex::new(Vec::new()));
         client
@@ -655,8 +659,7 @@ impl server::Server for ProxyHandler {
 impl Drop for ProxyHandler {
     fn drop(&mut self) {
         log::debug!("Closing client. Clear all channels");
-        self.alive.store(false, Ordering::Relaxed);
-        self.activity_notify.notify_one();
+        self.connection.cancel();
         self.channels.clear();
     }
 }
@@ -743,11 +746,11 @@ async fn test_touch_signals_only_after_the_window() {
     let handler = template.new_client(None);
     let notify = handler.activity_notify.clone();
     assert!(
-        !handler.activity.lock().unwrap().is_active(REFRESH_WINDOW),
+        !handler.activity.lock().unwrap().is_recent(),
         "no input yet"
     );
     handler.touch();
-    assert!(handler.activity.lock().unwrap().is_active(REFRESH_WINDOW));
+    assert!(handler.activity.lock().unwrap().is_recent());
     tokio::time::timeout(Duration::from_millis(50), notify.notified())
         .await
         .expect("opening the window signals");
@@ -759,7 +762,7 @@ async fn test_touch_signals_only_after_the_window() {
         "input inside the window does not signal"
     );
     tokio::time::advance(REFRESH_WINDOW).await;
-    assert!(!handler.activity.lock().unwrap().is_active(REFRESH_WINDOW));
+    assert!(!handler.activity.lock().unwrap().is_recent());
     handler.touch();
     tokio::time::timeout(Duration::from_millis(50), notify.notified())
         .await
@@ -772,18 +775,18 @@ async fn test_connections_do_not_share_activity() {
     let first = template.new_client(None);
     let second = template.new_client(None);
     let first_notify = first.activity_notify.clone();
-    assert!(!first.activity.lock().unwrap().is_active(REFRESH_WINDOW));
-    assert!(!second.activity.lock().unwrap().is_active(REFRESH_WINDOW));
+    assert!(!first.activity.lock().unwrap().is_recent());
+    assert!(!second.activity.lock().unwrap().is_recent());
     first.touch();
     tokio::time::timeout(Duration::from_millis(50), first_notify.notified())
         .await
         .expect("the first connection signals");
     assert!(
-        first.activity.lock().unwrap().is_active(REFRESH_WINDOW),
+        first.activity.lock().unwrap().is_recent(),
         "the first connection has its own window"
     );
     assert!(
-        !second.activity.lock().unwrap().is_active(REFRESH_WINDOW),
+        !second.activity.lock().unwrap().is_recent(),
         "the second connection starts closed"
     );
     second.touch();
@@ -793,7 +796,7 @@ async fn test_connections_do_not_share_activity() {
     assert!(!Arc::ptr_eq(&first_notify, &second.activity_notify));
     drop(first);
     assert!(
-        second.alive.load(Ordering::Relaxed),
+        !second.connection.is_cancelled(),
         "closing one connection must not mark another dead"
     );
 }
@@ -802,11 +805,7 @@ async fn test_connections_do_not_share_activity() {
 async fn test_drop_marks_the_connection_dead() {
     let mut template = test_handler();
     let handler = template.new_client(None);
-    let alive = handler.alive.clone();
-    let notify = handler.activity_notify.clone();
+    let connection = handler.connection.clone();
     drop(handler);
-    assert!(!alive.load(Ordering::Relaxed));
-    tokio::time::timeout(Duration::from_millis(100), notify.notified())
-        .await
-        .expect("drop wakes the refresh task");
+    assert!(connection.is_cancelled());
 }

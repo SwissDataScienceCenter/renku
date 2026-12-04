@@ -18,8 +18,13 @@ pub struct Client {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionDeadline {
-    pub remaining: Option<Duration>,
-    pub alive: bool,
+    // How long until the session is hibernated when it is idle.
+    // It will be None if the session is not idle or the timestamp from the response could not be
+    // parsed.
+    pub time_to_hibernation: Option<Duration>,
+    // Whether the session is actively doing things (which includes running, starting or stopping).
+    // I.e. it is not hibernated, completed (for a job) or failed.
+    pub is_active: bool,
 }
 
 #[derive(Debug)]
@@ -47,12 +52,32 @@ struct SessionResponse {
 
 #[derive(serde::Deserialize)]
 struct SessionStatus {
+    // Possible options from the API for state are:
+    // running, starting, stopping, failed, hibernated, succeeded.
+    // We don't use an enum for state just to be more resistant to API changes.
     state: String,
     will_hibernate_at: Option<String>,
 }
 
-fn parse_timestamp(value: Option<String>) -> Option<jiff::Timestamp> {
-    value.and_then(|s| s.parse::<jiff::Timestamp>().ok())
+impl SessionResponse {
+    // Parse and convert the response from the API into something easier to use internally.
+    fn to_deadline(&self) -> SessionDeadline {
+        let now = jiff::Timestamp::now();
+        let deadline = self
+            .status
+            .will_hibernate_at
+            .as_ref()
+            .and_then(|s| s.parse::<jiff::Timestamp>().ok());
+        SessionDeadline {
+            time_to_hibernation: remaining_from(deadline, now),
+            // Only a terminal session is not alive: a readiness blip or a future
+            // Amalthea state must not stop the proxy's per-connection timer.
+            is_active: !matches!(
+                self.status.state.as_str(),
+                "hibernated" | "failed" | "succeeded"
+            ),
+        }
+    }
 }
 
 /// Whole seconds remaining until a deadline, rounded up so the proxy never closes early.
@@ -138,6 +163,7 @@ impl Client {
         Ok(success)
     }
 
+    // Calls the data services API to pathc the sessions lastInteraction time to "now".
     pub async fn touch_session(&self, session: &str) -> SessionResult<()> {
         let url = make_url(&self.data_services_url, ["sessions", session])
             .map_err(SessionError::Failed)?;
@@ -160,6 +186,7 @@ impl Client {
         }
     }
 
+    // Calls the data services API to get the status of a Renku session.
     pub async fn session_deadline(&self, session: &str) -> SessionResult<SessionDeadline> {
         let url = make_url(&self.data_services_url, ["sessions", session])
             .map_err(SessionError::Failed)?;
@@ -181,17 +208,7 @@ impl Client {
                 color_eyre::Report::new(e).wrap_err("parsing the session deadline"),
             )
         })?;
-        let now = jiff::Timestamp::now();
-        let deadline = parse_timestamp(body.status.will_hibernate_at);
-        Ok(SessionDeadline {
-            remaining: remaining_from(deadline, now),
-            // Only a terminal session is not alive: a readiness blip or a future
-            // Amalthea state must not stop the proxy's per-connection timer.
-            alive: !matches!(
-                body.status.state.as_str(),
-                "hibernated" | "failed" | "succeeded"
-            ),
-        })
+        Ok(body.to_deadline())
     }
 
     async fn with_token<F>(&self, build: F) -> SessionResult<reqwest::Response>
@@ -363,9 +380,9 @@ mod tests {
         );
 
         let deadline = deadline_response(body, 200).await.unwrap();
-        let remaining = deadline.remaining.unwrap().as_secs();
+        let remaining = deadline.time_to_hibernation.unwrap().as_secs();
         assert!((595..=605).contains(&remaining), "remaining={remaining}");
-        assert!(deadline.alive);
+        assert!(deadline.is_active);
     }
 
     #[tokio::test]
@@ -374,8 +391,8 @@ mod tests {
             r#"{"lastInteraction":null,"status":{"state":"running","will_hibernate_at":null}}"#
                 .to_string();
         let deadline = deadline_response(body, 200).await.unwrap();
-        assert_eq!(deadline.remaining, None);
-        assert!(deadline.alive);
+        assert_eq!(deadline.time_to_hibernation, None);
+        assert!(deadline.is_active);
     }
 
     #[tokio::test]
@@ -383,8 +400,8 @@ mod tests {
         let body = r#"{"lastInteraction":"not-a-date","status":{"state":"running","will_hibernate_at":"13 o'clock"}}"#
             .to_string();
         let deadline = deadline_response(body, 200).await.unwrap();
-        assert_eq!(deadline.remaining, None);
-        assert!(deadline.alive);
+        assert_eq!(deadline.time_to_hibernation, None);
+        assert!(deadline.is_active);
     }
 
     #[tokio::test]
@@ -403,7 +420,7 @@ mod tests {
                 r#"{{"lastInteraction":null,"status":{{"state":"{state}","will_hibernate_at":null}}}}"#
             );
             let deadline = deadline_response(body, 200).await.unwrap();
-            assert_eq!(deadline.alive, expected, "state={state}");
+            assert_eq!(deadline.is_active, expected, "state={state}");
         }
     }
 
