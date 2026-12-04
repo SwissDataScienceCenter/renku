@@ -25,6 +25,7 @@ impl Activity {
         self.last_input.is_some_and(|at| at.elapsed() < window)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn idle_at(&self, window: Duration) -> Option<Instant> {
         self.last_input.map(|at| at + window)
     }
