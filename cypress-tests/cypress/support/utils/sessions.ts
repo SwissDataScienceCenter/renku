@@ -180,21 +180,6 @@ export function getPodName(url: string): string {
   return `${sessionName}-0`;
 }
 
-// /** Execute a command in a running session pod using kubectl. */
-// export function executeInSession(
-//   url: string,
-//   command: string,
-// ): Cypress.Chainable<string> {
-//   const namespace = getK8sNamespace(url);
-//   const podName = getPodName(url);
-
-//   return cy
-//     .exec(`kubectl exec --namespace ${namespace} ${podName} -- ${command}`, {
-//       timeout: TIMEOUTS.long,
-//     })
-//     .then((result) => result.stdout.trim());
-// }
-
 /** Execute a command in a running session pod using kubectl. */
 export function executeInSession(
   url: string,
@@ -202,11 +187,9 @@ export function executeInSession(
 ): Cypress.Chainable<string> {
   const namespace = getK8sNamespace(url);
   const podName = getPodName(url);
-  return cy.task('kubectl', {namespace, podName, command}, {timeout: TIMEOUTS.long})
-
-  // return cy
-  //   .exec(`kubectl exec --namespace ${namespace} ${podName} -- ${command}`, {
-  //     timeout: TIMEOUTS.long,
-  //   })
-  //   .then((result) => result.stdout.trim());
+  return cy.task(
+    "kubectl",
+    { namespace, podName, command },
+    { timeout: TIMEOUTS.long },
+  );
 }
