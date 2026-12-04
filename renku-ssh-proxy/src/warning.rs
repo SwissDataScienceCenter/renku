@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-/// How long before the cull the warning appears.
 pub(crate) const WARN_LEAD: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,9 +10,8 @@ pub(crate) enum TimerAction {
     RecheckAndClose,
 }
 
-/// The deadline state machine. A fresh `remaining` is the only source of truth: any touch on
-/// the session moves the deadline, so it answers the "is someone active elsewhere" question
-/// without a second, separately rounded source.
+/// Decide from the remaining deadline. A fresh `remaining` is the only truth: a touch elsewhere
+/// moves the deadline, so measuring silence separately would round twice.
 pub(crate) fn decide(active: bool, remaining: Option<Duration>) -> TimerAction {
     if active {
         return TimerAction::Reset;
@@ -30,7 +28,6 @@ pub(crate) fn decide(active: bool, remaining: Option<Duration>) -> TimerAction {
     TimerAction::Nothing
 }
 
-/// The warning text written to each shell's stderr, mirroring the browser's wording.
 pub(crate) fn warning_line(remaining: Duration) -> String {
     let minutes = remaining.as_secs().div_ceil(60).max(1);
     let unit = if minutes == 1 { "minute" } else { "minutes" };

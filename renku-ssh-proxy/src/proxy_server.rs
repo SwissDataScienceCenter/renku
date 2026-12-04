@@ -91,7 +91,6 @@ pub enum SshMsg {
     Subsystem(String),
 }
 
-/// Delivers the timer's warning and close to the client's interactive shells.
 struct ClientAlerts {
     handle: server::Handle,
     channels: Arc<Mutex<Vec<ChannelId>>>,
@@ -143,7 +142,6 @@ pub struct ProxyHandler {
     activity_notify: Arc<Notify>,
     alive: Arc<AtomicBool>,
     timer_started: Arc<AtomicBool>,
-    /// Channels that requested a pty or a shell: the only ones that receive the idle warning.
     shell_channels: Arc<Mutex<Vec<ChannelId>>>,
 }
 
@@ -259,10 +257,8 @@ impl ProxyHandler {
         }
     }
 
-    /// Starts the per-connection timer exactly once.
-    ///
-    /// A tunnel-only connection (`ssh -N -L`) never opens a session channel, so a start tied to
-    /// `channel_open_session` left it without keepalive, warning or close.
+    /// A tunnel-only connection (`ssh -N -L`) never opens a session channel, so a timer started
+    /// from `channel_open_session` would miss keepalive, warning and close.
     fn start_timer(&mut self, session: &mut server::Session) {
         if self.timer_started.swap(true, Ordering::Relaxed) {
             return;

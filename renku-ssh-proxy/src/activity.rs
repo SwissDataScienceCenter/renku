@@ -30,12 +30,9 @@ impl Activity {
     }
 }
 
-/// Whether a client data chunk is a terminal answering a query rather than a keystroke.
-///
-/// A resize or an attach makes the client ask the terminal what it is, where the cursor is and
-/// what colours it uses; the answers arrive as ordinary channel data. Counting them keeps a
-/// session alive forever on a tiling window manager, so they are not presence. Keys and pasted
-/// text share the same ESC prefix and do count.
+/// Terminal replies are not presence. Resizes and re-attaches make the terminal answer
+/// device-attribute, colour and cursor-position queries; those would keep a session alive
+/// forever on a tiling window manager. Keys and pasted text use the same ESC prefix and do count.
 pub(crate) fn is_terminal_reply(data: &[u8]) -> bool {
     let Some(rest) = data.strip_prefix(b"\x1b[") else {
         return data.starts_with(b"\x1b]");

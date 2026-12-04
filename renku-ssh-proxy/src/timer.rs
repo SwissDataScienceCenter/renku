@@ -1,6 +1,3 @@
-//! The per-connection session timer: read at startup, refresh on input, warn before the cull,
-//! and close at it.
-
 use crate::activity::{Activity, REFRESH_WINDOW};
 use crate::data_services::{SessionClient, SessionDeadline, SessionError};
 use crate::warning::{TimerAction, WARN_LEAD, decide, warning_line};
@@ -12,16 +9,13 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-/// The reason sent to the client when the cull takes the connection.
 pub(crate) const DISCONNECT_REASON: &str = "Session paused due to inactivity";
 
-/// Where the warning and the disconnect go. A port so the loop is testable without russh.
 pub(crate) trait SessionAlerts: Send + Sync {
     fn warn(&self, text: &str) -> impl Future<Output = ()> + Send;
     fn disconnect(&self, reason: &str) -> impl Future<Output = ()> + Send;
 }
 
-/// Starts the timer for one connection.
 pub(crate) fn spawn_timer<C: SessionClient + 'static, A: SessionAlerts + 'static>(
     client: Arc<C>,
     session: String,
@@ -33,8 +27,6 @@ pub(crate) fn spawn_timer<C: SessionClient + 'static, A: SessionAlerts + 'static
     tokio::spawn(run_timer(client, session, activity, notify, alive, alerts));
 }
 
-/// One touch per `REFRESH_WINDOW` while input flows. While idle, read at startup, at the warning
-/// and the deadline, or once per window when the session reports no deadline.
 pub(crate) async fn run_timer<C: SessionClient, A: SessionAlerts>(
     client: Arc<C>,
     session: String,
@@ -179,7 +171,6 @@ pub(crate) async fn run_timer<C: SessionClient, A: SessionAlerts>(
     }
 }
 
-/// What a read said, aged by the elapsed monotonic time since it was made.
 fn remaining(last_read: Option<&(Instant, SessionDeadline)>, now: Instant) -> Option<Duration> {
     let (read_at, deadline) = last_read?;
     deadline
@@ -187,7 +178,6 @@ fn remaining(last_read: Option<&(Instant, SessionDeadline)>, now: Instant) -> Op
         .map(|left| left.saturating_sub(now.duration_since(*read_at)))
 }
 
-/// The next read or decision point, or `None` when only a notification can make progress.
 fn next_wake(
     last_read: Option<&(Instant, SessionDeadline)>,
     last_touch: Option<Instant>,
@@ -322,7 +312,6 @@ mod tests {
                     .unwrap_or(Scripted::Ok)
                 {
                     Scripted::Ok => Ok(SessionDeadline {
-                        // A session that was just touched: the default must not sit on the lead.
                         remaining: Some(20 * MIN),
                         alive: true,
                     }),
@@ -404,7 +393,6 @@ mod tests {
                 alive.clone(),
                 alerts.clone(),
             ));
-            // Leave the startup read pending so the test can script it before advancing time.
             Timer {
                 fake,
                 activity,
@@ -415,8 +403,6 @@ mod tests {
             }
         }
 
-        /// Simulates one keystroke: records input, and wakes the loop only when the
-        /// activity window reopens, as production does.
         async fn input(&self) {
             let reopened = {
                 let mut activity = self.activity.lock().unwrap();
@@ -432,10 +418,7 @@ mod tests {
         }
 
         async fn wait(&self, duration: Duration) {
-            // Run the pending startup read at the current instant before advancing time.
             tokio::task::yield_now().await;
-            // Step one second at a time: a timer registered by a woken loop has to be due
-            // at a moment the paused time still passes through.
             let mut left = duration;
             while left > Duration::ZERO {
                 let step = left.min(Duration::from_secs(1));
@@ -583,8 +566,6 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_warns_at_the_lead_when_silence_is_a_second_short() {
         let timer = Timer::start().await;
-        // The server reports one deadline as two numbers that are rounded apart, so at the
-        // warning boundary the silence can read a second short.
         timer.fake.script_read(Some(15 * MIN));
         timer.fake.script_read(Some(WARN_LEAD));
 
@@ -698,7 +679,6 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_a_touch_elsewhere_pushes_the_warning_out() {
         let timer = Timer::start().await;
-        // A peer is typing: every read sees the deadline pushed out again.
         timer.fake.script_read(Some(19 * MIN));
         timer.fake.script_read(Some(14 * MIN));
         timer.fake.script_read(Some(10 * MIN));
