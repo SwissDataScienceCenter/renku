@@ -1,7 +1,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::time::Duration;
 
 use crate::Settings;
+use crate::activity::{Activity, REFRESH_WINDOW};
 use crate::data_services::Client;
 use color_eyre::eyre::{OptionExt, Result};
 use russh::keys::ssh_key::{HashAlg, PublicKey};
@@ -10,12 +15,19 @@ use russh::server::Server as _;
 use russh::{Channel, ChannelId, ChannelMsg, Pty, Sig};
 use russh::{client, server};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tokio::sync::mpsc;
 
 /// Creates and runs a proxy server
 pub async fn serve_proxy(settings: &Settings) -> Result<()> {
+    let token_provider = Arc::new(crate::keycloak::TokenProvider::new(
+        &settings.keycloak,
+        &settings.data_services_timeout,
+    )?);
     let client = Client::new(
         &settings.secret_service_url,
+        &settings.data_services_url,
+        token_provider,
         &settings.data_services_timeout,
     )?;
     let mut ph = ProxyHandler::new(client)
@@ -44,11 +56,12 @@ impl client::Handler for TargetHandler {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         match &self.expected_host_key {
-            // compare key data only: the wire key carries no comment and the pinned key may
-            Some(pk) => Ok(server_public_key.key_data() == pk.key_data()),
+            // compare key data only: the key received from the server carries no comment,
+            // the pinned key may carry one, and a certificate authenticates its embedded key.
+            Some(pk) => Ok(server_public_key.public_key().key_data() == pk.key_data()),
             None => Ok(false),
         }
     }
@@ -78,6 +91,46 @@ pub enum SshMsg {
     Subsystem(String),
 }
 
+struct ClientAlerts {
+    handle: server::Handle,
+    channels: Arc<Mutex<Vec<ChannelId>>>,
+}
+
+impl crate::timer::SessionAlerts for ClientAlerts {
+    async fn warn(&self, text: &str) {
+        let ids = self
+            .channels
+            .lock()
+            .expect("shell channels mutex poisoned")
+            .clone();
+        let count = ids.len();
+        for id in ids {
+            // A channel that closed between the snapshot and the write is not worth failing over.
+            // Stderr, not stdout: on a shell started without a pty (`ssh -T`), stdout would feed
+            // the remote command's stdin and run the text.
+            if let Err(err) = self
+                .handle
+                .extended_data(id, 1, format!("\r\n{text}\r\n"))
+                .await
+            {
+                log::warn!("Could not write the idle warning to {id}: {err:?}");
+            }
+        }
+        log::debug!("Idle warning handed to {count} shell channel(s)");
+    }
+
+    async fn disconnect(&self, reason: &str) {
+        let _ = self
+            .handle
+            .disconnect(
+                russh::Disconnect::ByApplication,
+                reason.to_string(),
+                String::new(),
+            )
+            .await;
+    }
+}
+
 #[derive(Clone)]
 pub struct ProxyHandler {
     pub target: Option<Target>,
@@ -85,6 +138,11 @@ pub struct ProxyHandler {
     channels: HashMap<ChannelId, mpsc::Sender<SshMsg>>,
     client: Arc<Client>,
     auth_key: Option<Arc<PrivateKey>>,
+    activity: Arc<Mutex<Activity>>,
+    activity_notify: Arc<Notify>,
+    alive: Arc<AtomicBool>,
+    timer_started: Arc<AtomicBool>,
+    shell_channels: Arc<Mutex<Vec<ChannelId>>>,
 }
 
 impl ProxyHandler {
@@ -95,6 +153,11 @@ impl ProxyHandler {
             channels: HashMap::new(),
             client: Arc::new(client),
             auth_key: None,
+            activity: Arc::new(Mutex::new(Activity::default())),
+            activity_notify: Arc::new(Notify::new()),
+            alive: Arc::new(AtomicBool::new(true)),
+            timer_started: Arc::new(AtomicBool::new(false)),
+            shell_channels: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -106,6 +169,27 @@ impl ProxyHandler {
     pub fn with_auth_key(mut self, key: Arc<PrivateKey>) -> Self {
         self.auth_key = Some(key);
         self
+    }
+
+    fn shell_channels(&self) -> Arc<Mutex<Vec<ChannelId>>> {
+        self.shell_channels.clone()
+    }
+
+    fn remember_shell(&self, channel: ChannelId) {
+        let mut channels = self
+            .shell_channels
+            .lock()
+            .expect("shell channels mutex poisoned");
+        if !channels.contains(&channel) {
+            channels.push(channel);
+        }
+    }
+
+    fn forget_shell(&self, channel: ChannelId) {
+        self.shell_channels
+            .lock()
+            .expect("shell channels mutex poisoned")
+            .retain(|id| *id != channel);
     }
 
     fn set_target_host<T: AsRef<str>>(&mut self, host: T) {
@@ -161,6 +245,40 @@ impl ProxyHandler {
         Ok(())
     }
 
+    fn touch(&self) {
+        // A poison means a panic unwound through this per-connection lock, which nothing
+        // guarded here can cause: a poison is a bug, so fail loudly rather than hide it.
+        let mut activity = self.activity.lock().expect("activity mutex poisoned");
+        let reopened = !activity.is_active(REFRESH_WINDOW);
+        activity.touch();
+        drop(activity);
+        if reopened {
+            self.activity_notify.notify_one();
+        }
+    }
+
+    /// A tunnel-only connection (`ssh -N -L`) never opens a session channel, so a timer started
+    /// from `channel_open_session` would miss keepalive, warning and close.
+    fn start_timer(&mut self, session: &mut server::Session) {
+        if self.timer_started.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let Some(target) = &self.target else {
+            return;
+        };
+        crate::timer::spawn_timer(
+            self.client.clone(),
+            target.host.clone(),
+            self.activity.clone(),
+            self.activity_notify.clone(),
+            self.alive.clone(),
+            Arc::new(ClientAlerts {
+                handle: session.handle(),
+                channels: self.shell_channels(),
+            }),
+        );
+    }
+
     fn is_allowed_forward_target(host: &str) -> bool {
         host.eq_ignore_ascii_case("localhost")
             || host
@@ -172,7 +290,12 @@ impl ProxyHandler {
 impl server::Handler for ProxyHandler {
     type Error = color_eyre::eyre::Error;
 
-    async fn auth_publickey(&mut self, user: &str, public_key: &PublicKey) -> Result<server::Auth> {
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: server::VerifiedPublicKey<'_>,
+    ) -> Result<server::Auth> {
+        let public_key = key.public_key;
         if self.target.is_none() || user.trim().is_empty() {
             log::warn!("No target host set!");
             return Ok(server::Auth::reject());
@@ -205,6 +328,7 @@ impl server::Handler for ProxyHandler {
         reply: server::ChannelOpenHandle,
         session: &mut server::Session,
     ) -> Result<()> {
+        self.start_timer(session);
         log::debug!("Entering channel_open_session");
         let client_id = channel.id();
         let upstream = self.connect_target().await?;
@@ -230,7 +354,11 @@ impl server::Handler for ProxyHandler {
         data: &[u8],
         _session: &mut server::Session,
     ) -> Result<()> {
-        log::debug!("Sending data...");
+        let reply = crate::activity::is_terminal_reply(data);
+        if !reply {
+            self.touch();
+        }
+        log::debug!("Sending data... {} bytes, reply={}", data.len(), reply);
         self.forward(&channel, SshMsg::Data(data.to_vec())).await
     }
 
@@ -239,7 +367,9 @@ impl server::Handler for ProxyHandler {
         channel: ChannelId,
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
+        self.touch();
         log::debug!("Requesting shell...");
+        self.remember_shell(channel);
         let _ = self.forward(&channel, SshMsg::Shell).await;
         session.channel_success(channel)?;
         Ok(())
@@ -251,6 +381,7 @@ impl server::Handler for ProxyHandler {
         _session: &mut server::Session,
     ) -> Result<()> {
         log::debug!("Sending eof...");
+        self.forget_shell(channel);
         self.forward(&channel, SshMsg::Eof).await
     }
 
@@ -261,6 +392,7 @@ impl server::Handler for ProxyHandler {
     ) -> Result<()> {
         log::debug!("Remove channel {} on channel_close...", channel);
         self.channels.remove(&channel);
+        self.forget_shell(channel);
         Ok(())
     }
 
@@ -297,7 +429,9 @@ impl server::Handler for ProxyHandler {
         modes: &[(russh::Pty, u32)],
         _session: &mut server::Session,
     ) -> Result<()> {
+        self.touch();
         log::debug!("Sending pty request...");
+        self.remember_shell(channel);
         self.forward(
             &channel,
             SshMsg::Pty {
@@ -359,6 +493,7 @@ impl server::Handler for ProxyHandler {
         reply: server::ChannelOpenHandle,
         session: &mut server::Session,
     ) -> Result<()> {
+        self.start_timer(session);
         if ProxyHandler::is_allowed_forward_target(host_to_connect) {
             let client_id = channel.id();
             log::debug!(
@@ -495,14 +630,24 @@ async fn proxy_channel(
 impl server::Server for ProxyHandler {
     type Handler = Self;
     fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
-        self.clone()
+        let mut client = self.clone();
+        client.activity = Arc::new(Mutex::new(Activity::default()));
+        client.activity_notify = Arc::new(Notify::new());
+        client.alive = Arc::new(AtomicBool::new(true));
+        client.timer_started = Arc::new(AtomicBool::new(false));
+        client.shell_channels = Arc::new(Mutex::new(Vec::new()));
+        client
     }
     fn handle_session_error(&mut self, error: <Self::Handler as russh::server::Handler>::Error) {
         let cause = error.downcast_ref::<russh::Error>();
-        if let Some(russh::Error::Disconnect) = cause {
-            log::debug!("Client disconnected: {error:#?}");
-        } else {
-            log::error!("Session error: {error:#?}");
+        match cause {
+            Some(russh::Error::Disconnect) => log::debug!("Client disconnected: {error:#?}"),
+            Some(russh::Error::IO(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                log::debug!(
+                    "Connection closed without a disconnect message (probe or dropped client): {error:#?}"
+                );
+            }
+            _ => log::error!("Session error: {error:#?}"),
         }
     }
 }
@@ -510,6 +655,8 @@ impl server::Server for ProxyHandler {
 impl Drop for ProxyHandler {
     fn drop(&mut self) {
         log::debug!("Closing client. Clear all channels");
+        self.alive.store(false, Ordering::Relaxed);
+        self.activity_notify.notify_one();
         self.channels.clear();
     }
 }
@@ -545,6 +692,8 @@ async fn test_check_server_key_pins_expected_and_rejects_other() {
     let mut handler = TargetHandler {
         expected_host_key: Some(pinned),
     };
+    let presented = russh::keys::PublicKeyOrCertificate::from(presented);
+    let other = russh::keys::PublicKeyOrCertificate::from(other);
     assert!(handler.check_server_key(&presented).await.unwrap());
     assert!(!handler.check_server_key(&other).await.unwrap());
 }
@@ -560,5 +709,104 @@ async fn test_check_server_key_fails_closed_without_pin() {
     let mut handler = TargetHandler {
         expected_host_key: None,
     };
+    let key = russh::keys::PublicKeyOrCertificate::from(key);
     assert!(!handler.check_server_key(&key).await.unwrap());
+}
+
+#[cfg(test)]
+fn test_handler() -> ProxyHandler {
+    let provider = Arc::new(
+        crate::keycloak::TokenProvider::new(
+            &crate::keycloak::KeycloakSettings {
+                url: "http://127.0.0.1:1/auth/".to_string(),
+                realm: "test".to_string(),
+                client_id: "ssh-proxy".to_string(),
+                client_secret: "s".to_string(),
+            },
+            &Duration::from_secs(1),
+        )
+        .unwrap(),
+    );
+    let client = Client::new(
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:1",
+        provider,
+        &Duration::from_secs(1),
+    )
+    .unwrap();
+    ProxyHandler::new(client)
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_touch_signals_only_after_the_window() {
+    let mut template = test_handler();
+    let handler = template.new_client(None);
+    let notify = handler.activity_notify.clone();
+    assert!(
+        !handler.activity.lock().unwrap().is_active(REFRESH_WINDOW),
+        "no input yet"
+    );
+    handler.touch();
+    assert!(handler.activity.lock().unwrap().is_active(REFRESH_WINDOW));
+    tokio::time::timeout(Duration::from_millis(50), notify.notified())
+        .await
+        .expect("opening the window signals");
+    handler.touch();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), notify.notified())
+            .await
+            .is_err(),
+        "input inside the window does not signal"
+    );
+    tokio::time::advance(REFRESH_WINDOW).await;
+    assert!(!handler.activity.lock().unwrap().is_active(REFRESH_WINDOW));
+    handler.touch();
+    tokio::time::timeout(Duration::from_millis(50), notify.notified())
+        .await
+        .expect("input after the window signals again");
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_connections_do_not_share_activity() {
+    let mut template = test_handler();
+    let first = template.new_client(None);
+    let second = template.new_client(None);
+    let first_notify = first.activity_notify.clone();
+    assert!(!first.activity.lock().unwrap().is_active(REFRESH_WINDOW));
+    assert!(!second.activity.lock().unwrap().is_active(REFRESH_WINDOW));
+    first.touch();
+    tokio::time::timeout(Duration::from_millis(50), first_notify.notified())
+        .await
+        .expect("the first connection signals");
+    assert!(
+        first.activity.lock().unwrap().is_active(REFRESH_WINDOW),
+        "the first connection has its own window"
+    );
+    assert!(
+        !second.activity.lock().unwrap().is_active(REFRESH_WINDOW),
+        "the second connection starts closed"
+    );
+    second.touch();
+    tokio::time::timeout(Duration::from_millis(50), second.activity_notify.notified())
+        .await
+        .expect("the second connection starts its own window");
+    assert!(!Arc::ptr_eq(&first_notify, &second.activity_notify));
+    drop(first);
+    assert!(
+        second.alive.load(Ordering::Relaxed),
+        "closing one connection must not mark another dead"
+    );
+}
+
+#[tokio::test]
+async fn test_drop_marks_the_connection_dead() {
+    let mut template = test_handler();
+    let handler = template.new_client(None);
+    let alive = handler.alive.clone();
+    let notify = handler.activity_notify.clone();
+    drop(handler);
+    assert!(!alive.load(Ordering::Relaxed));
+    tokio::time::timeout(Duration::from_millis(100), notify.notified())
+        .await
+        .expect("drop wakes the refresh task");
 }

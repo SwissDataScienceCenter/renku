@@ -15,8 +15,10 @@ clap-verbosity-flag = "3.0.4"
 clap_complete = { version = "4.5.61", features = ["unstable-dynamic"] }
 color-eyre = "0.6.5"
 env_logger = "0.11"
+form_urlencoded = "1"
 humantime = "2.4.0"
 humantime-serde = "1.1.1"
+jiff = "0.2"
 log = "0.4.27"
 rand = { version = "0.10", features = ["thread_rng"] }
 reqwest = { version = "0.13.4", default-features = false, features = [
@@ -25,7 +27,7 @@ reqwest = { version = "0.13.4", default-features = false, features = [
   "json",
   "rustls",
 ] }
-russh = "0.62.6"
+russh = "0.65.1"
 serde = { version = "1.0.229", default-features = false, features = [
   "serde_derive",
 ] }
@@ -43,6 +45,10 @@ ssh-key = { version = "=0.7.0-rc.11", features = [
 tokio = { version = "1.53.1", features = ["full"] }
 tokio-rustls = "0.26.4"
 toml = "1.1.5"
+
+[dev-dependencies]
+tokio = { version = "1.53.1", features = ["test-util"] }
+wiremock = "0.6"
 
 [build-dependencies]
 vergen-gix = { version = "10.0.1", features = [
