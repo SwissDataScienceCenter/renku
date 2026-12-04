@@ -332,6 +332,17 @@ impl server::Handler for ProxyHandler {
         log::debug!("Entering channel_open_session");
         let client_id = channel.id();
         let upstream = self.connect_target().await?;
+        if !self.timer_started.swap(true, Ordering::Relaxed)
+            && let Some(target) = &self.target
+        {
+            crate::timer::spawn_timer(
+                self.client.clone(),
+                target.host.clone(),
+                self.activity.clone(),
+                self.activity_notify.clone(),
+                self.alive.clone(),
+            );
+        }
         let up_channel = upstream.channel_open_session().await?;
         let (tx, rx) = mpsc::channel::<SshMsg>(64);
         self.channels.insert(client_id, tx);

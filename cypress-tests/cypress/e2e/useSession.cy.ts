@@ -3,7 +3,7 @@ import { generatorProjectName } from "../support/commands/projects";
 import { validateLogin, getRandomString } from "../support/commands/general";
 import { v4 as uuidv4 } from "uuid";
 
-const username = Cypress.env("TEST_USERNAME");
+const username = Cypress.expose("TEST_USERNAME");
 
 const projectTestConfig = {
   projectAlreadyExists: false,
