@@ -39,13 +39,18 @@ global environments and custom-image environments are not supported yet.
 2. In RenkuLab, click on the **user** icon at the top right and go to the SSH keys section.
 3. Click on **+** to add a new key.
 4. Paste the key, give it a name (for example, `work-laptop`), and save it.
-   <!-- TODO: screenshot -->
-   
-## 2. Launch a session
+   <p class="image-container-l">
+   ![image.png](./connect-to-renku-session-with-ssh-10.png)
+   </p>
+
+## 2. Create a SSH session launcher and start it
 
 Create a session launcher from a code-based environment, and select **ssh** as front end.
 Start the session in the UI and you copy the **session name** that appears in RenkuLab.
-<!-- TODO: where the session name is shown in the UI (session page / sessions list) + screenshot -->
+
+   <p class="image-container-l">
+   ![image.png](./connect-to-renku-session-with-ssh-20.png)
+   </p>
 
 ## 3. Connect from your terminal
 
