@@ -13,19 +13,13 @@ pub(crate) enum TimerAction {
 /// Decide from the remaining deadline. A fresh `remaining` is the only truth: a touch elsewhere
 /// moves the deadline, so measuring silence separately would round twice.
 pub(crate) fn decide(active: bool, remaining: Option<Duration>) -> TimerAction {
-    if active {
-        return TimerAction::Reset;
+    match (active, remaining) {
+        (true, _) => TimerAction::Reset,
+        (false, None) => TimerAction::Nothing,
+        (false, Some(left)) if left.is_zero() => TimerAction::RecheckAndClose,
+        (false, Some(left)) if left <= WARN_LEAD => TimerAction::Warn(left),
+        (false, Some(_)) => TimerAction::Nothing,
     }
-    let Some(remaining) = remaining else {
-        return TimerAction::Nothing;
-    };
-    if remaining.is_zero() {
-        return TimerAction::RecheckAndClose;
-    }
-    if remaining <= WARN_LEAD {
-        return TimerAction::Warn(remaining);
-    }
-    TimerAction::Nothing
 }
 
 pub(crate) fn warning_line(remaining: Duration) -> String {
