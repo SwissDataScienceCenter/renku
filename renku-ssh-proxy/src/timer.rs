@@ -97,6 +97,9 @@ async fn check_api<C: SessionClient>(client: &Arc<C>, session: &str) -> Status {
     }
 }
 
+/// Runs the timer until the connection closes, the session goes away or the proxy disconnects
+/// the client. Cancelling `connection` drops the timer even while it waits on the API, so a
+/// closed connection never gets a warning or a disconnect afterwards.
 pub(crate) async fn run_timer<C: SessionClient, A: SessionAlerts>(
     client: Arc<C>,
     session: String,
@@ -104,7 +107,22 @@ pub(crate) async fn run_timer<C: SessionClient, A: SessionAlerts>(
     connection: CancellationToken,
     alerts: Arc<A>,
 ) {
+    tokio::select! {
+        biased;
+        () = connection.cancelled() => {},  // ssh connection closed
+        () = timer_loop(client, session, notify, alerts) => {},
+    }
+}
+
+async fn timer_loop<C: SessionClient, A: SessionAlerts>(
+    client: Arc<C>,
+    session: String,
+    notify: Arc<Notify>,
+    alerts: Arc<A>,
+) {
     let mut tick = tokio::time::interval(REFRESH_WINDOW);
+    // After a slow API call, tick once and carry on instead of catching up in a burst.
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut warn_at: Option<Instant> = None;
     let mut close_at: Option<Instant> = None;
     // when the session was last patched to keep it active
@@ -124,9 +142,8 @@ pub(crate) async fn run_timer<C: SessionClient, A: SessionAlerts>(
         };
         tokio::select! {
             biased;
-            () = connection.cancelled() => return,  // ssh connection closed
             () = notify.notified() => {
-                // user activity occured fefresh the session with the API
+                // user activity occurred: refresh the session with the API
                 let now = Instant::now();
                 if last_refresh.is_none_or(|at| now - at >= REFRESH_WINDOW) {
                     last_refresh = Some(now);
@@ -212,16 +229,13 @@ pub(crate) async fn run_timer<C: SessionClient, A: SessionAlerts>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::activity::REFRESH_WINDOW;
-    use crate::data_services::{SessionClient, SessionError, SessionResult, SessionStatus};
+    use crate::data_services::SessionResult;
     use color_eyre::eyre::eyre;
     use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
-    use tokio::sync::Notify;
+    use std::sync::Mutex;
     use tokio::task::JoinHandle;
 
+    const SEC: Duration = Duration::from_secs(1);
     const MIN: Duration = Duration::from_secs(60);
 
     #[derive(Clone, Copy)]
@@ -233,33 +247,74 @@ mod tests {
         Failed,
     }
 
+    /// Renku as one session sees it: it hibernates `idle_timeout` after the last interaction.
+    struct Renku {
+        idle_timeout: Duration,
+        last_interaction: Instant,
+    }
+
+    impl Renku {
+        fn remaining(&self) -> Duration {
+            self.idle_timeout
+                .saturating_sub(Instant::now() - self.last_interaction)
+        }
+    }
+
+    /// Answers reads from the script first, then from the Renku model if one is set, and
+    /// otherwise with a deadline 20 minutes out.
     #[derive(Default)]
     struct FakeClient {
-        touches: AtomicUsize,
-        reads: AtomicUsize,
+        touches: Mutex<Vec<Instant>>,
+        /// When each read started.
+        reads: Mutex<Vec<Instant>>,
         touch_script: Mutex<VecDeque<Scripted>>,
         read_script: Mutex<VecDeque<Scripted>>,
+        /// How long each read takes, in order; reads past the end are instant.
+        read_delays: Mutex<VecDeque<Duration>>,
         read_gate: Mutex<Option<Arc<Notify>>>,
+        renku: Mutex<Option<Renku>>,
     }
 
     impl FakeClient {
-        fn new() -> Arc<Self> {
-            Arc::new(Self::default())
-        }
-
-        fn touches(&self) -> usize {
-            self.touches.load(Ordering::Relaxed)
-        }
-
-        fn reads(&self) -> usize {
-            self.reads.load(Ordering::Relaxed)
-        }
-
         fn script_read(&self, remaining: Option<Duration>) {
-            self.read_script
+            self.script(Scripted::Deadline(remaining));
+        }
+
+        fn script(&self, read: Scripted) {
+            self.read_script.lock().unwrap().push_back(read);
+        }
+
+        fn script_touch(&self, touch: Scripted) {
+            self.touch_script.lock().unwrap().push_back(touch);
+        }
+
+        fn delay_reads(&self, delays: &[Duration]) {
+            self.read_delays.lock().unwrap().extend(delays);
+        }
+
+        /// Holds every read until the returned gate is notified once per read.
+        fn gate_reads(&self) -> Arc<Notify> {
+            let gate = Arc::new(Notify::new());
+            *self.read_gate.lock().unwrap() = Some(gate.clone());
+            gate
+        }
+
+        /// Model Renku with `idle_timeout`, `remaining` of which is left right now.
+        fn renku(&self, idle_timeout: Duration, remaining: Duration) {
+            *self.renku.lock().unwrap() = Some(Renku {
+                idle_timeout,
+                last_interaction: Instant::now() - (idle_timeout - remaining),
+            });
+        }
+
+        /// Another connection, or the Renku UI, interacts with the session.
+        fn touch_elsewhere(&self) {
+            self.renku
                 .lock()
                 .unwrap()
-                .push_back(Scripted::Deadline(remaining));
+                .as_mut()
+                .expect("touch_elsewhere needs a Renku model")
+                .last_interaction = Instant::now();
         }
     }
 
@@ -270,15 +325,15 @@ mod tests {
     impl SessionClient for FakeClient {
         fn touch_session(&self, _session: &str) -> impl Future<Output = SessionResult<()>> + Send {
             async move {
-                self.touches.fetch_add(1, Ordering::Relaxed);
-                match self
-                    .touch_script
-                    .lock()
-                    .unwrap()
-                    .pop_front()
-                    .unwrap_or(Scripted::Ok)
-                {
-                    Scripted::Ok => Ok(()),
+                self.touches.lock().unwrap().push(Instant::now());
+                let scripted = self.touch_script.lock().unwrap().pop_front();
+                match scripted.unwrap_or(Scripted::Ok) {
+                    Scripted::Ok => {
+                        if let Some(renku) = self.renku.lock().unwrap().as_mut() {
+                            renku.last_interaction = Instant::now();
+                        }
+                        Ok(())
+                    }
                     Scripted::NotAlive | Scripted::Gone => Err(SessionError::SessionGone),
                     Scripted::Failed => Err(SessionError::Failed(eyre!("touch failed"))),
                     Scripted::Deadline(_) => unreachable!("deadlines are read scripts"),
@@ -291,18 +346,26 @@ mod tests {
             _session: &str,
         ) -> impl Future<Output = SessionResult<SessionStatus>> + Send {
             async move {
-                self.reads.fetch_add(1, Ordering::Relaxed);
+                self.reads.lock().unwrap().push(Instant::now());
                 let gate = self.read_gate.lock().unwrap().clone();
                 if let Some(gate) = gate {
                     gate.notified().await;
                 }
-                match self
-                    .read_script
-                    .lock()
-                    .unwrap()
-                    .pop_front()
-                    .unwrap_or(Scripted::Ok)
-                {
+                let delay = self.read_delays.lock().unwrap().pop_front();
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                }
+                let scripted = self.read_script.lock().unwrap().pop_front();
+                let modelled = || {
+                    self.renku
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map_or(Scripted::Ok, |renku| {
+                            Scripted::Deadline(Some(renku.remaining()))
+                        })
+                };
+                match scripted.unwrap_or_else(modelled) {
                     Scripted::Ok => Ok(SessionStatus {
                         time_to_hibernation: Some(20 * MIN),
                         is_active: true,
@@ -324,19 +387,9 @@ mod tests {
 
     #[derive(Default)]
     struct FakeAlerts {
-        warns: Mutex<Vec<String>>,
-        disconnects: Mutex<Vec<String>>,
+        warns: Mutex<Vec<(Instant, String)>>,
+        disconnects: Mutex<Vec<(Instant, String)>>,
         warn_delay: Mutex<Duration>,
-    }
-
-    impl FakeAlerts {
-        fn warns(&self) -> Vec<String> {
-            self.warns.lock().unwrap().clone()
-        }
-
-        fn disconnects(&self) -> Vec<String> {
-            self.disconnects.lock().unwrap().clone()
-        }
     }
 
     #[expect(
@@ -350,18 +403,26 @@ mod tests {
                 if !delay.is_zero() {
                     tokio::time::advance(delay).await;
                 }
-                self.warns.lock().unwrap().push(text.to_string());
+                self.warns
+                    .lock()
+                    .unwrap()
+                    .push((Instant::now(), text.to_string()));
             }
         }
 
         fn disconnect(&self, reason: &str) -> impl Future<Output = ()> + Send {
             async move {
-                self.disconnects.lock().unwrap().push(reason.to_string());
+                self.disconnects
+                    .lock()
+                    .unwrap()
+                    .push((Instant::now(), reason.to_string()));
             }
         }
     }
 
+    /// A timer under test. All times it reports are measured from its start.
     struct Timer {
+        start: Instant,
         fake: Arc<FakeClient>,
         notify: Arc<Notify>,
         connection: CancellationToken,
@@ -370,8 +431,10 @@ mod tests {
     }
 
     impl Timer {
-        async fn start() -> Self {
-            let fake = FakeClient::new();
+        /// Spawns the timer; it first runs at the next `settle`, `wait` or `input`, so scripts
+        /// set right after `start` apply from the first read on.
+        fn start() -> Self {
+            let fake = Arc::new(FakeClient::default());
             let notify = Arc::new(Notify::new());
             let connection = CancellationToken::new();
             let alerts = Arc::new(FakeAlerts::default());
@@ -383,6 +446,7 @@ mod tests {
                 alerts.clone(),
             ));
             Timer {
+                start: Instant::now(),
                 fake,
                 notify,
                 connection,
@@ -391,223 +455,660 @@ mod tests {
             }
         }
 
+        fn since_start(&self, at: &[Instant]) -> Vec<Duration> {
+            at.iter().map(|at| *at - self.start).collect()
+        }
+
+        fn touches(&self) -> Vec<Duration> {
+            self.since_start(&self.fake.touches.lock().unwrap())
+        }
+
+        fn reads(&self) -> usize {
+            self.fake.reads.lock().unwrap().len()
+        }
+
+        fn warns(&self) -> Vec<Duration> {
+            let warns = self.alerts.warns.lock().unwrap();
+            self.since_start(&warns.iter().map(|(at, _)| *at).collect::<Vec<_>>())
+        }
+
+        fn disconnects(&self) -> Vec<Duration> {
+            let disconnects = self.alerts.disconnects.lock().unwrap();
+            assert!(
+                disconnects
+                    .iter()
+                    .all(|(_, reason)| reason == DISCONNECT_REASON)
+            );
+            self.since_start(&disconnects.iter().map(|(at, _)| *at).collect::<Vec<_>>())
+        }
+
+        fn is_finished(&self) -> bool {
+            self.handle.is_finished()
+        }
+
+        /// Lets the timer run until it waits on something, without moving the clock.
+        async fn settle(&self) {
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        /// A keystroke from the user.
         async fn input(&self) {
             self.notify.notify_one();
-            tokio::task::yield_now().await;
-            tokio::task::yield_now().await;
+            self.settle().await;
         }
 
+        /// Moves the clock a second at a time, letting the timer run at every step.
         async fn wait(&self, duration: Duration) {
-            tokio::task::yield_now().await;
+            self.settle().await;
             let mut left = duration;
             while left > Duration::ZERO {
-                let step = left.min(Duration::from_secs(1));
+                let step = left.min(SEC);
                 tokio::time::advance(step).await;
-                tokio::task::yield_now().await;
+                self.settle().await;
                 left -= step;
             }
-            tokio::task::yield_now().await;
         }
 
-        async fn wait_window(&self) {
-            self.wait(REFRESH_WINDOW).await;
+        /// Moves the clock to `at` after the start.
+        async fn wait_until(&self, at: Duration) {
+            let now = Instant::now() - self.start;
+            assert!(now <= at, "already at {now:?}, cannot go back to {at:?}");
+            self.wait(at - now).await;
         }
+    }
+
+    // --- Connection lifecycle -------------------------------------------------------------
+
+    #[tokio::test(start_paused = true)]
+    async fn test_cancel_stops_the_timer_while_it_waits() {
+        let timer = Timer::start();
+        timer.settle().await;
+        assert_eq!(timer.reads(), 1, "only the read at connection start");
+        assert!(!timer.is_finished());
+
+        timer.connection.cancel();
+        timer.settle().await;
+        assert!(timer.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_cancel_wins_over_ready_branches() {
+        let timer = Timer::start();
+        // The first tick is due at once and the input is pending, but the connection is gone.
+        timer.notify.notify_one();
+        timer.connection.cancel();
+        timer.settle().await;
+        assert!(timer.is_finished());
+        assert_eq!(timer.reads(), 0);
+        assert!(timer.touches().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_cancel_during_a_slow_read_sends_nothing() {
+        let timer = Timer::start();
+        timer.fake.script_read(Some(Duration::ZERO)); // tick: both alarms due at once
+        timer.fake.script_read(Some(Duration::ZERO)); // close re-read: would disconnect
+        let gate = timer.fake.gate_reads();
+        gate.notify_one(); // let the tick read through
+        timer.settle().await;
+        assert_eq!(timer.reads(), 2, "the close re-read is in flight");
+        assert!(!timer.is_finished());
+
+        timer.connection.cancel();
+        timer.settle().await;
+        assert!(timer.is_finished(), "cancel does not wait for the read");
+        gate.notify_one();
+        timer.wait(MIN).await;
+        assert!(timer.warns().is_empty());
+        assert!(timer.disconnects().is_empty());
+    }
+
+    // --- Refreshing Renku -----------------------------------------------------------------
+
+    #[tokio::test(start_paused = true)]
+    async fn test_first_input_refreshes_at_once() {
+        let timer = Timer::start();
+        timer.wait(30 * SEC).await;
+        assert!(timer.touches().is_empty(), "no input, no refresh");
+        timer.input().await;
+        assert_eq!(timer.touches(), vec![30 * SEC]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_input_after_a_window_refreshes_again() {
+        let timer = Timer::start();
+        timer.input().await;
+        timer.wait(REFRESH_WINDOW - SEC).await;
+        timer.input().await;
+        assert_eq!(
+            timer.touches(),
+            vec![Duration::ZERO],
+            "still inside the window"
+        );
+
+        timer.wait(SEC).await;
+        timer.input().await;
+        assert_eq!(timer.touches(), vec![Duration::ZERO, REFRESH_WINDOW]);
     }
 
     #[tokio::test(start_paused = true)]
     async fn test_input_touches_once_per_window() {
-        let timer = Timer::start().await;
+        let timer = Timer::start();
         for _ in 0..10 {
-            timer.wait(Duration::from_secs(30)).await;
+            timer.wait(30 * SEC).await;
             timer.input().await;
         }
-        assert_eq!(timer.fake.touches(), 1, "10 inputs, one touch");
+        assert_eq!(timer.touches().len(), 1, "10 inputs, one touch");
         assert_eq!(
-            timer.fake.reads(),
+            timer.reads(),
             2,
             "the read at connection start and one at the window boundary"
         );
 
         for _ in 0..10 {
-            timer.wait(Duration::from_secs(30)).await;
+            timer.wait(30 * SEC).await;
             timer.input().await;
         }
-        assert_eq!(timer.fake.touches(), 2, "the next window touches again");
+        assert_eq!(timer.touches().len(), 2, "the next window touches again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_typing_for_an_hour_refreshes_once_per_window() {
+        // Regression: an earlier version refreshed only once while the user kept typing.
+        let timer = Timer::start();
+        timer.fake.renku(60 * MIN, 60 * MIN);
+        for _ in 0..3600 {
+            timer.input().await;
+            timer.wait(SEC).await;
+        }
+        let expected: Vec<_> = (0..12).map(|i| i * REFRESH_WINDOW).collect();
+        assert_eq!(timer.touches(), expected);
+        assert!(timer.warns().is_empty());
+        assert!(timer.disconnects().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_a_burst_of_input_refreshes_once() {
+        let timer = Timer::start();
+        timer.settle().await;
+        for _ in 0..1000 {
+            timer.notify.notify_one();
+            tokio::task::yield_now().await;
+        }
+        timer.settle().await;
+        assert_eq!(
+            timer.touches().len(),
+            1,
+            "a paste or an upload is one refresh"
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn test_output_only_never_touches() {
-        let timer = Timer::start().await;
-        timer.wait_window().await;
-        assert_eq!(timer.fake.touches(), 0, "output never touches");
+        let timer = Timer::start();
+        timer.wait(REFRESH_WINDOW).await;
+        assert!(timer.touches().is_empty(), "output never touches");
         assert_eq!(
-            timer.fake.reads(),
+            timer.reads(),
             2,
             "the read at connection start and one at the window boundary"
         );
     }
 
     #[tokio::test(start_paused = true)]
+    async fn test_refresh_of_a_gone_session_stops_the_timer() {
+        let timer = Timer::start();
+        timer.fake.script_touch(Scripted::Gone);
+        timer.input().await;
+        assert_eq!(timer.touches().len(), 1);
+        assert!(timer.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_failed_refresh_is_retried_after_a_window() {
+        let timer = Timer::start();
+        timer.fake.script_touch(Scripted::Failed);
+
+        timer.wait(30 * SEC).await;
+        timer.input().await;
+        assert_eq!(timer.touches().len(), 1);
+
+        timer.wait(30 * SEC).await;
+        timer.input().await;
+        assert_eq!(timer.touches().len(), 1, "no retry inside the window");
+
+        timer.wait(REFRESH_WINDOW).await;
+        timer.input().await;
+        assert_eq!(timer.touches().len(), 2, "the next window retries");
+        assert!(!timer.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_input_inside_a_window_is_not_reported() {
+        // Known trade-off: Renku hears about the first keystroke of a window only, so it can
+        // hibernate up to one window before "last keystroke + idle timeout".
+        let timer = Timer::start();
+        timer.fake.renku(30 * MIN, 30 * MIN);
+        timer.input().await; // refreshes Renku at 0
+        timer.wait_until(4 * MIN).await;
+        timer.input().await; // inside the window: not reported
+        assert_eq!(timer.touches(), vec![Duration::ZERO]);
+
+        timer.wait_until(30 * MIN).await;
+        assert_eq!(
+            timer.warns().first(),
+            Some(&(20 * MIN)),
+            "warned 10 min before 30 min after the refresh, not after the last keystroke"
+        );
+        assert_eq!(timer.disconnects(), vec![30 * MIN - CLOSE_LEAD]);
+    }
+
+    // --- Alarm clearing on input ----------------------------------------------------------
+
+    #[tokio::test(start_paused = true)]
+    async fn test_input_cancels_the_warning_and_the_close() {
+        let timer = Timer::start();
+        timer.fake.script_read(Some(2 * MIN));
+        timer.fake.script_read(Some(2 * MIN));
+
+        timer.settle().await;
+        assert_eq!(
+            timer.warns(),
+            vec![Duration::ZERO],
+            "the warning fires at once"
+        );
+
+        timer.wait(MIN).await;
+        timer.input().await;
+        assert_eq!(timer.touches().len(), 1, "input touches the session");
+
+        timer.wait(3 * MIN).await;
+        assert!(timer.disconnects().is_empty(), "input cancels the close");
+        assert_eq!(timer.warns().len(), 1, "and the warning does not repeat");
+        assert_eq!(timer.reads(), 2, "no read until the next window");
+        assert!(!timer.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_input_inside_the_window_keeps_the_alarms() {
+        // Renku's deadline only moves on a refresh, so input that is not reported must leave
+        // the warning and the close in place.
+        let timer = Timer::start();
+        timer.fake.renku(7 * MIN, 7 * MIN);
+        timer.wait_until(MIN).await;
+        timer.input().await; // refresh at 1:00, deadline 8:00
+        timer.wait_until(5 * MIN).await; // tick: 3 min left, warns, close at 7:55
+        assert_eq!(timer.warns().last(), Some(&(5 * MIN)));
+
+        timer.wait_until(5 * MIN + 30 * SEC).await;
+        timer.input().await; // 4:30 after the refresh: not reported
+        assert_eq!(timer.touches(), vec![MIN]);
+
+        timer.wait_until(8 * MIN - CLOSE_LEAD - SEC).await;
+        assert!(timer.disconnects().is_empty());
+        timer.wait(SEC).await;
+        assert_eq!(timer.disconnects(), vec![8 * MIN - CLOSE_LEAD]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_failed_refresh_keeps_the_alarms() {
+        let timer = Timer::start();
+        timer.fake.script_read(Some(12 * MIN)); // tick: warn at 2:00
+        timer.fake.script_read(Some(WARN_LEAD)); // warning re-read
+        timer.fake.script_touch(Scripted::Failed);
+
+        timer.wait_until(MIN).await;
+        timer.input().await;
+        assert_eq!(timer.touches().len(), 1);
+
+        timer.wait_until(2 * MIN).await;
+        assert_eq!(timer.warns(), vec![2 * MIN]);
+    }
+
+    // --- Periodic tick --------------------------------------------------------------------
+
+    #[tokio::test(start_paused = true)]
+    async fn test_first_tick_reads_at_start() {
+        let timer = Timer::start();
+        timer.settle().await;
+        assert_eq!(timer.reads(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_alarms_count_from_when_the_read_returned() {
+        let timer = Timer::start();
+        timer.fake.delay_reads(&[2 * SEC]);
+        timer.fake.script_read(Some(12 * MIN)); // returns at 0:02: warn at 2:02
+        timer.fake.script_read(Some(WARN_LEAD));
+
+        timer.wait_until(2 * MIN + SEC).await;
+        assert_eq!(timer.reads(), 1);
+        timer.wait(SEC).await;
+        assert_eq!(timer.reads(), 2, "the warning re-reads");
+        assert_eq!(timer.warns(), vec![2 * MIN + 2 * SEC]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn test_reads_at_the_warning_not_before() {
-        let timer = Timer::start().await;
+        let timer = Timer::start();
         timer.fake.script_read(Some(18 * MIN));
         timer.fake.script_read(Some(13 * MIN));
         timer.fake.script_read(Some(WARN_LEAD));
 
-        timer.wait(8 * MIN - Duration::from_secs(1)).await;
+        timer.wait(8 * MIN - SEC).await;
         assert_eq!(
-            timer.fake.reads(),
+            timer.reads(),
             2,
             "only the start read and the read at the window boundary"
         );
-        assert!(timer.alerts.warns().is_empty());
+        assert!(timer.warns().is_empty());
 
-        timer.wait(Duration::from_secs(1)).await;
-        assert_eq!(timer.fake.reads(), 3, "the warning instant reads again");
-        assert_eq!(timer.alerts.warns().len(), 1);
-        assert_eq!(timer.fake.touches(), 0);
+        timer.wait(SEC).await;
+        assert_eq!(timer.reads(), 3, "the warning instant reads again");
+        assert_eq!(timer.warns().len(), 1);
+        assert!(timer.touches().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_stops_on_not_alive() {
-        let timer = Timer::start().await;
-        timer.fake.script_read(Some(20 * MIN));
-        timer
-            .fake
-            .read_script
-            .lock()
-            .unwrap()
-            .push_back(Scripted::NotAlive);
-        timer.wait(10 * MIN).await;
-        assert_eq!(timer.fake.reads(), 2);
-        assert!(timer.handle.is_finished(), "alive: false stops the loop");
+    async fn test_tick_without_a_deadline_clears_the_alarms() {
+        let timer = Timer::start();
+        timer.fake.script_read(Some(16 * MIN)); // warn at 6:00, close at 15:55
+        for _ in 0..4 {
+            timer.fake.script_read(None);
+        }
+        timer.wait_until(20 * MIN).await;
+        assert_eq!(timer.reads(), 5, "ticks only, no alarm fired");
+        assert!(timer.warns().is_empty());
+        assert!(timer.disconnects().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_stops_on_session_gone() {
-        let timer = Timer::start().await;
-        timer.fake.script_read(Some(20 * MIN));
-        timer
-            .fake
-            .read_script
-            .lock()
-            .unwrap()
-            .push_back(Scripted::Gone);
-        timer.wait(10 * MIN).await;
-        assert_eq!(timer.fake.reads(), 2);
-        assert!(timer.handle.is_finished(), "a 404 stops the loop");
+    async fn test_no_deadline_never_warns_or_closes() {
+        let timer = Timer::start();
+        for _ in 0..4 {
+            timer.fake.script_read(None);
+        }
+        for _ in 0..3 {
+            timer.wait(REFRESH_WINDOW).await;
+        }
+        assert!(timer.warns().is_empty());
+        assert!(timer.disconnects().is_empty());
+        assert!(!timer.is_finished());
+        assert_eq!(timer.reads(), 4, "the start read plus one per window");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_failure_is_logged_and_retried_next_window() {
-        let timer = Timer::start().await;
-        timer
-            .fake
-            .read_script
-            .lock()
-            .unwrap()
-            .push_back(Scripted::Failed);
-        timer.wait(Duration::ZERO).await;
-        assert_eq!(timer.fake.reads(), 1);
-        assert!(
-            !timer.handle.is_finished(),
-            "a failure does not stop the loop"
-        );
-
-        timer.wait_window().await;
-        assert_eq!(timer.fake.reads(), 2, "the next window retries");
+    async fn test_tick_stops_on_a_session_that_is_not_active() {
+        for end in [Scripted::NotAlive, Scripted::Gone] {
+            let timer = Timer::start();
+            timer.fake.script_read(Some(20 * MIN));
+            timer.fake.script(end);
+            timer.wait(10 * MIN).await;
+            assert_eq!(timer.reads(), 2);
+            assert!(timer.is_finished(), "the tick stops the loop");
+        }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_touch_failure_is_retried_next_window() {
-        let timer = Timer::start().await;
-        timer
-            .fake
-            .touch_script
-            .lock()
-            .unwrap()
-            .push_back(Scripted::Failed);
-
-        timer.wait(Duration::from_secs(30)).await;
-        timer.input().await;
-        assert_eq!(timer.fake.touches(), 1);
-
-        timer.wait(Duration::from_secs(30)).await;
-        timer.input().await;
-        assert_eq!(timer.fake.touches(), 1, "no retry inside the window");
+    async fn test_failed_tick_is_retried_next_window() {
+        let timer = Timer::start();
+        timer.fake.script(Scripted::Failed);
+        timer.settle().await;
+        assert_eq!(timer.reads(), 1);
+        assert!(!timer.is_finished(), "a failure does not stop the loop");
 
         timer.wait(REFRESH_WINDOW).await;
-        timer.input().await;
-        assert_eq!(timer.fake.touches(), 2, "the next window retries");
+        assert_eq!(timer.reads(), 2, "the next window retries");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_exits_when_connection_drops() {
-        let timer = Timer::start().await;
-        timer.wait(Duration::ZERO).await;
-        timer.connection.cancel();
-        tokio::task::yield_now().await;
-        assert!(timer.handle.is_finished());
-        assert_eq!(timer.fake.reads(), 1, "only the read at connection start");
+    async fn test_failed_tick_keeps_the_alarms() {
+        let timer = Timer::start();
+        timer.fake.script_read(Some(16 * MIN)); // warn at 6:00
+        timer.fake.script(Scripted::Failed); // tick at 5:00
+        timer.fake.script_read(Some(WARN_LEAD)); // warning re-read
+
+        timer.wait_until(6 * MIN - SEC).await;
+        assert!(timer.warns().is_empty());
+        timer.wait(SEC).await;
+        assert_eq!(
+            timer.warns(),
+            vec![6 * MIN],
+            "the alarm survived the failed tick"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_little_time_left_warns_at_once() {
+        let timer = Timer::start();
+        timer.fake.script_read(Some(2 * MIN));
+        timer.fake.script_read(Some(2 * MIN));
+        timer.settle().await;
+        assert_eq!(timer.warns(), vec![Duration::ZERO]);
+        assert!(timer.disconnects().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_warns_ten_minutes_before_and_closes_at_the_deadline() {
+        let timer = Timer::start();
+        timer.fake.renku(20 * MIN, 20 * MIN);
+
+        timer.wait_until(10 * MIN - SEC).await;
+        assert!(timer.warns().is_empty(), "no warning before T-10");
+
+        timer.wait(SEC).await;
+        assert_eq!(timer.warns(), vec![10 * MIN], "the warning fires at T-10");
+
+        timer.wait_until(20 * MIN - CLOSE_LEAD - SEC).await;
+        // Accepted: every tick in the final stretch repeats the warning.
+        assert_eq!(timer.warns(), vec![10 * MIN, 15 * MIN]);
+        assert!(timer.disconnects().is_empty());
+
+        timer.wait(SEC).await;
+        assert_eq!(timer.disconnects(), vec![20 * MIN - CLOSE_LEAD]);
+        assert!(timer.is_finished(), "the loop ends after the close");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_missed_ticks_do_not_fire_in_a_burst() {
+        let timer = Timer::start();
+        timer.fake.delay_reads(&[12 * MIN]); // misses the ticks at 5:00 and 10:00
+        for _ in 0..3 {
+            timer.fake.script_read(None);
+        }
+        timer.wait_until(12 * MIN).await;
+        assert_eq!(timer.reads(), 2, "one catch-up tick, not two");
+        timer.wait_until(17 * MIN - SEC).await;
+        assert_eq!(timer.reads(), 2);
+        timer.wait(SEC).await;
+        assert_eq!(timer.reads(), 3, "ticks resume a window after the catch-up");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_constant_input_does_not_starve_the_ticks() {
+        let timer = Timer::start();
+        timer.fake.renku(60 * MIN, 60 * MIN);
+        let notify = timer.notify.clone();
+        let typist = tokio::spawn(async move {
+            loop {
+                notify.notify_one();
+                tokio::task::yield_now().await;
+            }
+        });
+        timer.wait_until(20 * MIN).await;
+        typist.abort();
+        let expected: Vec<_> = (0..5).map(|i| i * REFRESH_WINDOW).collect();
+        assert_eq!(timer.touches(), expected);
+        assert_eq!(timer.reads(), 5, "a tick every window");
+    }
+
+    // --- Warning alarm --------------------------------------------------------------------
+
+    #[tokio::test(start_paused = true)]
+    async fn test_warning_is_sent_once() {
+        let timer = Timer::start();
+        timer.fake.script_read(Some(12 * MIN));
+        timer.fake.script_read(Some(WARN_LEAD));
+
+        timer.wait_until(2 * MIN).await;
+        assert_eq!(timer.warns(), vec![2 * MIN]);
+        assert_eq!(timer.reads(), 2);
+
+        timer.wait_until(REFRESH_WINDOW - SEC).await;
+        assert_eq!(timer.warns().len(), 1, "the warning alarm is cleared");
+        assert_eq!(timer.reads(), 2, "and does not re-read");
     }
 
     #[tokio::test(start_paused = true)]
     async fn test_warns_when_the_deadline_is_exactly_the_lead() {
-        let timer = Timer::start().await;
+        let timer = Timer::start();
         timer.fake.script_read(Some(15 * MIN));
         timer.fake.script_read(Some(WARN_LEAD));
         timer.fake.script_read(Some(WARN_LEAD));
 
         timer.wait(5 * MIN).await;
-        let warns = timer.alerts.warns();
+        let warns = timer.warns();
         assert_eq!(warns.len(), 1, "{warns:?}");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_warns_ten_minutes_before_and_closes_at_the_deadline() {
-        let timer = Timer::start().await;
-        timer.fake.script_read(Some(20 * MIN)); // start
-        timer.fake.script_read(Some(15 * MIN)); // tick at 5 min
-        timer.fake.script_read(Some(10 * MIN)); // tick at 10 min
-        timer.fake.script_read(Some(10 * MIN)); // warning re-read at 10 min
-        timer.fake.script_read(Some(5 * MIN)); // tick at 15 min
-        timer.fake.script_read(Some(5 * MIN)); // warning re-read at 15 min
-        timer.fake.script_read(Some(CLOSE_LEAD)); // close re-read
+    async fn test_warning_waits_for_the_lead_not_the_window() {
+        let timer = Timer::start();
+        timer.fake.script_read(Some(22 * MIN));
+        timer.fake.script_read(Some(17 * MIN));
+        timer.fake.script_read(Some(12 * MIN));
+        timer.fake.script_read(Some(WARN_LEAD));
 
-        timer.wait(10 * MIN - Duration::from_secs(1)).await;
-        assert!(timer.alerts.warns().is_empty(), "no warning before T-10");
-
-        timer.wait(Duration::from_secs(1)).await;
-        assert_eq!(timer.alerts.warns().len(), 1, "the warning fires at T-10");
+        timer.wait(12 * MIN - SEC).await;
         assert!(
-            timer.alerts.disconnects().is_empty(),
-            "no disconnect before the deadline"
+            timer.warns().is_empty(),
+            "a window boundary does not warn early"
         );
 
-        timer.wait(5 * MIN).await;
+        timer.wait(SEC).await;
+        assert_eq!(timer.warns(), vec![12 * MIN]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_a_touch_elsewhere_pushes_the_warning_out() {
+        let timer = Timer::start();
+        timer.fake.renku(19 * MIN, 19 * MIN); // warn at 9:00
+        timer.wait_until(4 * MIN).await;
+        timer.fake.touch_elsewhere(); // deadline 23:00
+
+        timer.wait_until(13 * MIN - SEC).await;
+        assert!(timer.warns().is_empty(), "a moving deadline never warns");
+        assert!(timer.disconnects().is_empty());
+
+        timer.wait(SEC).await;
         assert_eq!(
-            timer.alerts.warns().len(),
-            2,
-            "a tick in the final stretch repeats the warning"
+            timer.warns(),
+            vec![13 * MIN],
+            "it warns once the lead is reached"
         );
-        assert!(timer.alerts.disconnects().is_empty());
+    }
 
-        timer
-            .wait(5 * MIN - CLOSE_LEAD - Duration::from_secs(1))
-            .await;
-        assert!(timer.alerts.disconnects().is_empty());
+    #[tokio::test(start_paused = true)]
+    async fn test_warning_within_the_slack_still_warns() {
+        // Rounding and request latency must not turn into a re-read loop.
+        let timer = Timer::start();
+        timer.fake.script_read(Some(12 * MIN));
+        timer.fake.script_read(Some(WARN_LEAD + COMPARISON_SLACK));
 
-        timer.wait(Duration::from_secs(1)).await;
+        timer.wait_until(REFRESH_WINDOW - SEC).await;
+        assert_eq!(timer.warns(), vec![2 * MIN]);
+        assert_eq!(timer.reads(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_warning_without_a_deadline_clears_the_alarms() {
+        let timer = Timer::start();
+        timer.fake.script_read(Some(12 * MIN)); // warn at 2:00, close at 11:55
+        for _ in 0..3 {
+            timer.fake.script_read(None); // warning re-read, ticks at 5:00 and 10:00
+        }
+        timer.wait_until(12 * MIN).await;
+        assert!(timer.warns().is_empty());
+        assert!(timer.disconnects().is_empty());
+        assert_eq!(timer.reads(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_failed_warning_read_is_retried_and_does_not_duplicate_warning() {
+        let timer = Timer::start();
+        timer.fake.script_read(Some(19 * MIN)); // start
+        timer.fake.script_read(Some(14 * MIN)); // tick at 5 min
+        timer.fake.script(Scripted::Failed);
+        timer.fake.script_read(Some(9 * MIN + RETRY_DELAY));
+
+        timer.wait(9 * MIN).await;
+        assert_eq!(timer.reads(), 3, "the warning read fails");
+        assert!(timer.warns().is_empty());
+
+        timer.wait(RETRY_DELAY).await;
+        assert_eq!(timer.reads(), 4, "the warning read is retried");
         assert_eq!(
-            timer.alerts.disconnects(),
-            vec![DISCONNECT_REASON.to_string()]
+            timer.warns(),
+            vec![9 * MIN + RETRY_DELAY],
+            "the retry warns once"
         );
-        assert!(timer.handle.is_finished(), "the loop ends after the close");
+        assert!(timer.disconnects().is_empty());
+
+        timer.wait(RETRY_DELAY - SEC).await;
+        assert_eq!(timer.warns().len(), 1, "no duplicate warning");
+        assert_eq!(timer.reads(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_warning_stops_on_a_session_that_is_not_active() {
+        for end in [Scripted::NotAlive, Scripted::Gone] {
+            let timer = Timer::start();
+            timer.fake.script_read(Some(12 * MIN));
+            timer.fake.script(end);
+            timer.wait_until(2 * MIN).await;
+            assert!(timer.is_finished());
+            assert!(timer.warns().is_empty());
+        }
+    }
+
+    // --- Close alarm ----------------------------------------------------------------------
+
+    #[tokio::test(start_paused = true)]
+    async fn test_disconnect_happens_once() {
+        let timer = Timer::start();
+        timer.fake.script_read(Some(Duration::ZERO));
+        timer.fake.script_read(Some(Duration::ZERO));
+
+        timer.wait(REFRESH_WINDOW).await;
+        assert_eq!(timer.disconnects(), vec![Duration::ZERO]);
+        assert!(timer.is_finished());
+
+        timer.wait(REFRESH_WINDOW).await;
+        assert_eq!(
+            timer.disconnects().len(),
+            1,
+            "one disconnect per connection"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_close_wins_when_both_alarms_are_due() {
+        let timer = Timer::start();
+        timer.fake.script_read(Some(3 * SEC));
+        timer.fake.script_read(Some(3 * SEC));
+        timer.settle().await;
+        assert_eq!(timer.disconnects(), vec![Duration::ZERO]);
+        assert!(
+            timer.warns().is_empty(),
+            "no warning right before the close"
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn test_closes_when_warning_delivery_finishes_after_the_deadline() {
-        let timer = Timer::start().await;
+        let timer = Timer::start();
         timer.fake.script_read(Some(20 * MIN));
         timer.fake.script_read(Some(15 * MIN));
         timer.fake.script_read(Some(WARN_LEAD));
@@ -618,253 +1119,167 @@ mod tests {
         *timer.alerts.warn_delay.lock().unwrap() = WARN_LEAD + MIN;
 
         timer.wait(10 * MIN).await;
-        assert_eq!(timer.alerts.warns().len(), 1);
-        assert_eq!(
-            timer.alerts.disconnects(),
-            vec![DISCONNECT_REASON.to_string()]
-        );
-        assert!(timer.handle.is_finished(), "the loop ends after the close");
+        assert_eq!(timer.warns().len(), 1);
+        assert_eq!(timer.disconnects().len(), 1);
+        assert!(timer.is_finished(), "the loop ends after the close");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_failed_warning_read_is_retried_and_does_not_duplicate_warning() {
-        let timer = Timer::start().await;
-        timer.fake.script_read(Some(19 * MIN)); // start
-        timer.fake.script_read(Some(14 * MIN)); // tick at 5 min
+    async fn test_rounding_and_latency_still_disconnect() {
+        // Regression: the re-read at the close rounds up and arrives late; it must not
+        // reschedule the close over and over.
+        let timer = Timer::start();
+        timer.fake.script_read(Some(20 * SEC)); // warn at once, close at 0:15
+        timer.fake.script_read(Some(20 * SEC)); // warning re-read
+        timer.fake.script_read(Some(CLOSE_LEAD + COMPARISON_SLACK)); // close re-read
         timer
             .fake
-            .read_script
-            .lock()
-            .unwrap()
-            .push_back(Scripted::Failed);
-        timer.fake.script_read(Some(9 * MIN + RETRY_DELAY));
+            .delay_reads(&[Duration::ZERO, Duration::ZERO, SEC]);
 
-        timer.wait(9 * MIN).await;
-        assert_eq!(timer.fake.reads(), 3, "the warning read fails");
-        assert!(timer.alerts.warns().is_empty());
-
-        timer.wait(RETRY_DELAY).await;
-        assert_eq!(timer.fake.reads(), 4, "the warning read is retried");
-        let warns = timer.alerts.warns();
-        assert_eq!(warns.len(), 1, "the retry warns once: {warns:?}");
-        assert!(timer.alerts.disconnects().is_empty());
-
-        timer.wait(RETRY_DELAY - Duration::from_secs(1)).await;
-        assert_eq!(timer.alerts.warns().len(), 1, "no duplicate warning");
-        assert_eq!(timer.fake.reads(), 4);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_warning_waits_for_the_lead_not_the_window() {
-        let timer = Timer::start().await;
-        timer.fake.script_read(Some(22 * MIN));
-        timer.fake.script_read(Some(17 * MIN));
-        timer.fake.script_read(Some(12 * MIN));
-        timer.fake.script_read(Some(WARN_LEAD));
-
-        timer.wait(12 * MIN - Duration::from_secs(1)).await;
-        assert!(
-            timer.alerts.warns().is_empty(),
-            "a window boundary does not warn early"
-        );
-
-        timer.wait(Duration::from_secs(1)).await;
-        let warns = timer.alerts.warns();
-        assert_eq!(warns.len(), 1, "{warns:?}");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_a_touch_elsewhere_pushes_the_warning_out() {
-        let timer = Timer::start().await;
-        timer.fake.script_read(Some(19 * MIN)); // start
-        timer.fake.script_read(Some(14 * MIN)); // tick at 5 min
-        timer.fake.script_read(Some(15 * MIN)); // warning re-read at 9 min: touched elsewhere
-        timer.fake.script_read(Some(14 * MIN)); // tick at 10 min
-        timer.fake.script_read(Some(10 * MIN)); // warning re-read at 14 min
-
-        timer.wait(14 * MIN - Duration::from_secs(1)).await;
-        assert!(
-            timer.alerts.warns().is_empty(),
-            "a moving deadline never warns"
-        );
-        assert!(timer.alerts.disconnects().is_empty());
-
-        timer.wait(Duration::from_secs(1)).await;
-        let warns = timer.alerts.warns();
-        assert_eq!(
-            warns.len(),
-            1,
-            "it warns once the lead is reached: {warns:?}"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_recheck_moves_the_deadline_and_keeps_the_connection() {
-        let timer = Timer::start().await;
-        timer.fake.script_read(Some(Duration::ZERO));
-        timer.fake.script_read(Some(5 * MIN));
-        timer.fake.script_read(Some(5 * MIN));
-
-        timer.wait_window().await;
-        assert!(
-            timer.alerts.disconnects().is_empty(),
-            "a moved deadline keeps the connection"
-        );
-
-        timer.wait_window().await;
-        assert!(timer.alerts.disconnects().is_empty());
-        let warns = timer.alerts.warns();
-        assert_eq!(warns.len(), 1, "the new deadline warns once: {warns:?}");
-        assert!(!timer.handle.is_finished());
+        timer.wait_until(MIN).await;
+        assert_eq!(timer.disconnects(), vec![16 * SEC]);
+        assert_eq!(timer.reads(), 3);
     }
 
     #[tokio::test(start_paused = true)]
     async fn test_a_touch_at_the_deadline_prevents_the_disconnect() {
-        let timer = Timer::start().await;
+        let timer = Timer::start();
         timer.fake.script_read(Some(Duration::ZERO));
         timer.fake.script_read(Some(10 * MIN));
         timer.fake.script_read(Some(15 * MIN));
 
         timer.wait(10 * MIN).await;
         assert!(
-            timer.alerts.disconnects().is_empty(),
+            timer.disconnects().is_empty(),
             "a moved deadline keeps every connection"
         );
         assert!(
-            timer.alerts.warns().is_empty(),
+            timer.warns().is_empty(),
             "and a deadline still above the lead does not warn"
         );
-        assert!(!timer.handle.is_finished());
+        assert!(!timer.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_recheck_moves_the_deadline_and_keeps_the_connection() {
+        let timer = Timer::start();
+        timer.fake.script_read(Some(Duration::ZERO));
+        timer.fake.script_read(Some(5 * MIN));
+        timer.fake.script_read(Some(5 * MIN));
+
+        timer.wait(REFRESH_WINDOW).await;
+        assert!(
+            timer.disconnects().is_empty(),
+            "a moved deadline keeps the connection"
+        );
+
+        timer.wait(REFRESH_WINDOW).await;
+        assert!(timer.disconnects().is_empty());
+        assert_eq!(timer.warns().len(), 1, "the new deadline warns once");
+        assert!(!timer.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_deadline_moved_far_warns_again() {
+        let timer = Timer::start();
+        timer.fake.renku(12 * MIN, 2 * MIN); // warns at once, close at 1:55
+        timer.wait_until(110 * SEC).await;
+        assert_eq!(timer.warns(), vec![Duration::ZERO]);
+        timer.fake.touch_elsewhere(); // deadline 13:50
+
+        timer.wait_until(3 * MIN + 50 * SEC - SEC).await;
+        assert!(timer.disconnects().is_empty(), "the close was rescheduled");
+        assert_eq!(timer.warns().len(), 1);
+        timer.wait(SEC).await;
+        assert_eq!(
+            timer.warns(),
+            vec![Duration::ZERO, 3 * MIN + 50 * SEC],
+            "and so was the warning: 10 min before the new deadline"
+        );
+
+        timer.wait_until(14 * MIN).await;
+        assert_eq!(timer.disconnects(), vec![13 * MIN + 50 * SEC - CLOSE_LEAD]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_deadline_moved_a_little_does_not_warn_again() {
+        // Regression: an extra warning fired about a second before the disconnect.
+        let timer = Timer::start();
+        timer.fake.renku(2 * MIN, 2 * MIN); // warns at once, close at 1:55
+        timer.wait_until(55 * SEC).await;
+        timer.fake.touch_elsewhere(); // deadline 2:55
+
+        timer.wait_until(3 * MIN).await;
+        assert_eq!(timer.disconnects(), vec![2 * MIN + 55 * SEC - CLOSE_LEAD]);
+        assert_eq!(timer.warns(), vec![Duration::ZERO], "no second warning");
     }
 
     #[tokio::test(start_paused = true)]
     async fn test_failed_recheck_keeps_the_connection() {
-        let timer = Timer::start().await;
+        let timer = Timer::start();
         timer.fake.script_read(Some(Duration::ZERO)); // start
-        timer
-            .fake
-            .read_script
-            .lock()
-            .unwrap()
-            .push_back(Scripted::Failed);
+        timer.fake.script(Scripted::Failed); // close re-read
         timer.fake.script_read(Some(Duration::ZERO)); // warning re-read
         timer.fake.script_read(Some(Duration::ZERO)); // close retry
 
-        timer.wait(Duration::ZERO).await;
+        timer.settle().await;
         assert!(
-            timer.alerts.disconnects().is_empty(),
+            timer.disconnects().is_empty(),
             "a failed re-read leaves the connection open"
         );
-        assert!(!timer.handle.is_finished());
+        assert!(!timer.is_finished());
 
         timer.wait(RETRY_DELAY).await;
-        assert_eq!(timer.fake.reads(), 4, "the close re-read is retried");
-        assert_eq!(
-            timer.alerts.disconnects(),
-            vec![DISCONNECT_REASON.to_string()]
-        );
-        assert!(timer.handle.is_finished());
+        assert_eq!(timer.reads(), 4, "the close re-read is retried");
+        assert_eq!(timer.disconnects(), vec![RETRY_DELAY]);
+        assert!(timer.is_finished());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_recheck_stops_on_a_session_that_is_not_alive() {
-        let timer = Timer::start().await;
-        timer.fake.script_read(Some(Duration::ZERO));
-        timer
-            .fake
-            .read_script
-            .lock()
-            .unwrap()
-            .push_back(Scripted::NotAlive);
+    async fn test_recheck_stops_on_a_session_that_is_not_active() {
+        for end in [Scripted::NotAlive, Scripted::Gone] {
+            let timer = Timer::start();
+            timer.fake.script_read(Some(Duration::ZERO));
+            timer.fake.script(end);
 
-        timer.wait_window().await;
-        assert!(
-            timer.alerts.disconnects().is_empty(),
-            "a hibernated session is not disconnected"
-        );
-        assert!(
-            timer.handle.is_finished(),
-            "a terminal re-read stops the loop"
-        );
+            timer.wait(REFRESH_WINDOW).await;
+            assert!(
+                timer.disconnects().is_empty(),
+                "a hibernated session is not disconnected"
+            );
+            assert!(timer.is_finished(), "a terminal re-read stops the loop");
+        }
     }
+
+    // --- Interaction and ordering ---------------------------------------------------------
 
     #[tokio::test(start_paused = true)]
     async fn test_input_during_deadline_read_does_not_warn() {
-        let timer = Timer::start().await;
+        let timer = Timer::start();
         timer.fake.script_read(Some(WARN_LEAD));
-        let release = Arc::new(Notify::new());
-        *timer.fake.read_gate.lock().unwrap() = Some(release.clone());
-        tokio::task::yield_now().await;
-        assert_eq!(timer.fake.reads(), 1, "the deadline read is pending");
+        let release = timer.fake.gate_reads();
+        timer.settle().await;
+        assert_eq!(timer.reads(), 1, "the deadline read is pending");
 
         timer.input().await;
         release.notify_one();
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
+        timer.settle().await;
 
-        assert!(timer.alerts.warns().is_empty());
+        assert!(timer.warns().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_input_cancels_the_warning_and_the_close() {
-        let timer = Timer::start().await;
-        timer.fake.script_read(Some(2 * MIN));
-        timer.fake.script_read(Some(2 * MIN));
-
-        timer.wait(Duration::ZERO).await;
-        assert_eq!(timer.alerts.warns().len(), 1, "the warning fires at once");
-
-        timer.wait(MIN).await;
-        timer.input().await;
-        assert_eq!(timer.fake.touches(), 1, "input touches the session");
-
-        timer.wait(3 * MIN).await;
-        assert!(
-            timer.alerts.disconnects().is_empty(),
-            "input cancels the close"
-        );
-        assert_eq!(
-            timer.alerts.warns().len(),
-            1,
-            "and the warning does not repeat"
-        );
-        assert_eq!(timer.fake.reads(), 2, "no read until the next window");
-        assert!(!timer.handle.is_finished());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_no_deadline_never_warns_or_closes() {
-        let timer = Timer::start().await;
-        for _ in 0..4 {
-            timer.fake.script_read(None);
+    async fn test_a_deadline_that_keeps_moving_does_not_spin() {
+        // Someone else keeps the session alive; every alarm finds the deadline moved. Each
+        // wake-up must leave the next one in the future.
+        let timer = Timer::start();
+        timer.fake.renku(12 * MIN, 12 * MIN);
+        for _ in 0..60 {
+            timer.wait(MIN).await;
+            timer.fake.touch_elsewhere();
         }
-        for _ in 0..3 {
-            timer.wait_window().await;
-        }
-        assert!(timer.alerts.warns().is_empty());
-        assert!(timer.alerts.disconnects().is_empty());
-        assert!(!timer.handle.is_finished());
-        assert_eq!(timer.fake.reads(), 4, "the start read plus one per window");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_disconnect_happens_once() {
-        let timer = Timer::start().await;
-        timer.fake.script_read(Some(Duration::ZERO));
-        timer.fake.script_read(Some(Duration::ZERO));
-
-        timer.wait_window().await;
-        assert_eq!(
-            timer.alerts.disconnects(),
-            vec![DISCONNECT_REASON.to_string()]
-        );
-        assert!(timer.handle.is_finished());
-
-        timer.wait_window().await;
-        assert_eq!(
-            timer.alerts.disconnects().len(),
-            1,
-            "one disconnect per connection"
-        );
+        assert!(timer.warns().is_empty());
+        assert!(timer.disconnects().is_empty());
+        assert!(timer.reads() < 100, "{} reads in an hour", timer.reads());
     }
 }
