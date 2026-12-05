@@ -17,13 +17,13 @@ pub struct Client {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionDeadline {
-    // How long until the session is hibernated when it is idle.
-    // It will be None if the session is not idle or the timestamp from the response could not be
-    // parsed.
+pub struct SessionStatus {
+    /// How long until the session is hibernated when it is idle.
+    /// It will be None if the session is not idle or the timestamp from the response could not be
+    /// parsed.
     pub time_to_hibernation: Option<Duration>,
-    // Whether the session is actively doing things (which includes running, starting or stopping).
-    // I.e. it is not hibernated, completed (for a job) or failed.
+    /// Whether the session is actively doing things (which includes running, starting or stopping).
+    /// I.e. it is not hibernated, completed (for a job) or failed.
     pub is_active: bool,
 }
 
@@ -39,19 +39,19 @@ pub type SessionResult<T> = std::result::Result<T, SessionError>;
 /// prove `Send` for `tokio::spawn`.
 pub(crate) trait SessionClient: Send + Sync {
     fn touch_session(&self, session: &str) -> impl Future<Output = SessionResult<()>> + Send;
-    fn session_deadline(
+    fn session_status(
         &self,
         session: &str,
-    ) -> impl Future<Output = SessionResult<SessionDeadline>> + Send;
+    ) -> impl Future<Output = SessionResult<SessionStatus>> + Send;
 }
 
 #[derive(serde::Deserialize)]
 struct SessionResponse {
-    status: SessionStatus,
+    status: SessionResponseStatus,
 }
 
 #[derive(serde::Deserialize)]
-struct SessionStatus {
+struct SessionResponseStatus {
     // Possible options from the API for state are:
     // running, starting, stopping, failed, hibernated, succeeded.
     // We don't use an enum for state just to be more resistant to API changes.
@@ -61,14 +61,16 @@ struct SessionStatus {
 
 impl SessionResponse {
     // Parse and convert the response from the API into something easier to use internally.
-    fn to_deadline(&self) -> SessionDeadline {
+    fn to_status(&self) -> SessionResult<SessionStatus> {
         let now = jiff::Timestamp::now();
         let deadline = self
             .status
             .will_hibernate_at
-            .as_ref()
-            .and_then(|s| s.parse::<jiff::Timestamp>().ok());
-        SessionDeadline {
+            .as_deref()
+            .map(str::parse::<jiff::Timestamp>)
+            .transpose()
+            .map_err(|e| SessionError::Failed(e.into()))?;
+        Ok(SessionStatus {
             time_to_hibernation: remaining_from(deadline, now),
             // Only a terminal session is not alive: a readiness blip or a future
             // Amalthea state must not stop the proxy's per-connection timer.
@@ -76,7 +78,7 @@ impl SessionResponse {
                 self.status.state.as_str(),
                 "hibernated" | "failed" | "succeeded"
             ),
-        }
+        })
     }
 }
 
@@ -187,7 +189,7 @@ impl Client {
     }
 
     // Calls the data services API to get the status of a Renku session.
-    pub async fn session_deadline(&self, session: &str) -> SessionResult<SessionDeadline> {
+    pub async fn session_status(&self, session: &str) -> SessionResult<SessionStatus> {
         let url = make_url(&self.data_services_url, ["sessions", session])
             .map_err(SessionError::Failed)?;
         log::debug!("Read session deadline: {}", url);
@@ -208,7 +210,7 @@ impl Client {
                 color_eyre::Report::new(e).wrap_err("parsing the session deadline"),
             )
         })?;
-        Ok(body.to_deadline())
+        body.to_status()
     }
 
     async fn with_token<F>(&self, build: F) -> SessionResult<reqwest::Response>
@@ -254,11 +256,11 @@ impl SessionClient for Client {
         async move { Client::touch_session(self, session).await }
     }
 
-    fn session_deadline(
+    fn session_status(
         &self,
         session: &str,
-    ) -> impl Future<Output = SessionResult<SessionDeadline>> + Send {
-        async move { Client::session_deadline(self, session).await }
+    ) -> impl Future<Output = SessionResult<SessionStatus>> + Send {
+        async move { Client::session_status(self, session).await }
     }
 }
 
@@ -358,7 +360,7 @@ mod tests {
         assert!(client_for(&kc, &ds).touch_session("s1").await.is_ok());
     }
 
-    async fn deadline_response(body: String, status: u16) -> SessionResult<SessionDeadline> {
+    async fn deadline_response(body: String, status: u16) -> SessionResult<SessionStatus> {
         let kc = token_server(1, 200).await;
         let ds = MockServer::start().await;
         Mock::given(method("GET"))
@@ -367,7 +369,7 @@ mod tests {
             .expect(1)
             .mount(&ds)
             .await;
-        client_for(&kc, &ds).session_deadline("s1").await
+        client_for(&kc, &ds).session_status("s1").await
     }
 
     #[tokio::test]

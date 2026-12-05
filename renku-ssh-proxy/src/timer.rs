@@ -1,15 +1,17 @@
-use crate::activity::{Activity, REFRESH_WINDOW};
-use crate::data_services::{SessionClient, SessionDeadline, SessionError};
-use crate::warning::{TimerAction, WARN_LEAD, decide, warning_line};
+use crate::activity::REFRESH_WINDOW;
+use crate::data_services::{SessionClient, SessionError, SessionStatus};
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) const DISCONNECT_REASON: &str = "Session paused due to inactivity";
+const CLOSE_LEAD: Duration = Duration::from_secs(5);
+const COMPARISON_SLACK: Duration = Duration::from_secs(5);
+const RETRY_DELAY: Duration = Duration::from_secs(30);
+const WARN_LEAD: Duration = Duration::from_mins(10);
 
 pub(crate) trait SessionAlerts: Send + Sync {
     fn warn(&self, text: &str) -> impl Future<Output = ()> + Send;
@@ -19,214 +21,199 @@ pub(crate) trait SessionAlerts: Send + Sync {
 pub(crate) fn spawn_timer<C: SessionClient + 'static, A: SessionAlerts + 'static>(
     client: Arc<C>,
     session: String,
-    activity: Arc<Mutex<Activity>>,
     notify: Arc<Notify>,
     connection: CancellationToken,
     alerts: Arc<A>,
 ) {
-    tokio::spawn(run_timer(
-        client, session, activity, notify, connection, alerts,
-    ));
+    tokio::spawn(run_timer(client, session, notify, connection, alerts));
+}
+
+fn alarms(will_hibernate_in: Duration) -> (Option<Instant>, Option<Instant>) {
+    let now = Instant::now();
+    (
+        Some(now + will_hibernate_in.saturating_sub(WARN_LEAD)),
+        Some(now + will_hibernate_in.saturating_sub(CLOSE_LEAD)),
+    )
+}
+
+#[derive(Debug)]
+enum RefreshResult {
+    Ok,
+    SessionGone,
+    Failed,
+}
+
+///Helper around touch to avoid repeating code
+async fn refresh_api<C: SessionClient>(client: &Arc<C>, session: &str) -> RefreshResult {
+    match client.touch_session(session).await {
+        Ok(()) => log::debug!("Touched the session for {session}"),
+        Err(SessionError::SessionGone) => {
+            log::info!("Session {session} is gone; stopping the timer");
+            return RefreshResult::SessionGone;
+        }
+        Err(SessionError::Failed(err)) => {
+            log::warn!("Could not touch the session for {session}: {err:#}");
+            return RefreshResult::Failed;
+        }
+    }
+    RefreshResult::Ok
+}
+
+/// The status of the session coming from the API.
+#[derive(Debug)]
+enum Status {
+    /// is_active == false or SessionGone: stop the timer
+    SessionGone,
+    /// request or parsing failed
+    Unknown,
+    /// not idle: no hibernates in
+    Active,
+    /// idle with hibernates in set
+    HibernatesIn(Duration),
+}
+
+async fn check_api<C: SessionClient>(client: &Arc<C>, session: &str) -> Status {
+    match client.session_status(session).await {
+        Ok(SessionStatus {
+            is_active: false,
+            time_to_hibernation: _,
+        }) => Status::SessionGone,
+        Ok(SessionStatus {
+            is_active: true,
+            time_to_hibernation: None,
+        }) => Status::Active,
+        Ok(SessionStatus {
+            is_active: true,
+            time_to_hibernation: Some(hibernates_in),
+        }) => Status::HibernatesIn(hibernates_in),
+        Err(SessionError::SessionGone) => {
+            log::info!("Session {session} is gone; stopping the timer");
+            Status::SessionGone
+        }
+        Err(SessionError::Failed(err)) => {
+            log::warn!("Could not read the session status for {session}: {err:#}");
+            Status::Unknown
+        }
+    }
 }
 
 pub(crate) async fn run_timer<C: SessionClient, A: SessionAlerts>(
     client: Arc<C>,
     session: String,
-    activity: Arc<Mutex<Activity>>,
     notify: Arc<Notify>,
     connection: CancellationToken,
     alerts: Arc<A>,
 ) {
-    // `(read_at, deadline)` from the last successful read, so its remaining time can age.
-    let mut last_read: Option<(Instant, SessionDeadline)> = None;
-    let mut last_touch: Option<Instant> = None;
-    let mut retry_at: Option<Instant> = None;
+    let mut tick = tokio::time::interval(REFRESH_WINDOW);
+    let mut warn_at: Option<Instant> = None;
+    let mut close_at: Option<Instant> = None;
+    // when the session was last patched to keep it active
+    let mut last_refresh: Option<Instant> = None;
     loop {
-        let (wake_active, idle_at) = {
-            let guard = activity.lock().expect("activity mutex poisoned");
-            (guard.is_recent(), guard.recent_until())
+        let warn_alarm = async {
+            match warn_at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await, // never fires
+            }
         };
-        let wake = next_wake(
-            last_read.as_ref(),
-            last_touch,
-            idle_at,
-            retry_at,
-            wake_active,
-        );
-        let woken = async {
-            match wake {
-                Some(wake) => {
-                    let _ = tokio::time::timeout_at(wake, notify.notified()).await;
-                }
-                None => notify.notified().await,
+        let close_alarm = async {
+            match close_at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await, // never fires
             }
         };
         tokio::select! {
-            // Checked first so a closed connection wins over a wake-up that is also ready.
             biased;
-            () = connection.cancelled() => return,
-            () = woken => {}
-        }
-        let now = Instant::now();
-        let active = activity
-            .lock()
-            .expect("activity mutex poisoned")
-            .is_recent();
-
-        if active {
-            if last_touch.is_none_or(|at| now.duration_since(at) >= REFRESH_WINDOW) {
-                // Count the attempt, not the success: a failed touch waits for the next window
-                // instead of retrying on the next keystroke.
-                last_touch = Some(now);
-                match client.touch_session(&session).await {
-                    Ok(()) => log::debug!("Touched the session for {session}"),
-                    Err(SessionError::SessionGone) => {
-                        log::info!("Session {session} is gone; stopping the timer");
-                        return;
-                    }
-                    Err(SessionError::Failed(err)) => {
-                        log::warn!("Could not touch the session for {session}: {err:#}");
+            () = connection.cancelled() => return,  // ssh connection closed
+            () = notify.notified() => {
+                // user activity occured fefresh the session with the API
+                let now = Instant::now();
+                if last_refresh.is_none_or(|at| now - at >= REFRESH_WINDOW) {
+                    last_refresh = Some(now);
+                    match refresh_api(&client, &session).await {
+                        RefreshResult::SessionGone => return,
+                        RefreshResult::Ok => { warn_at = None; close_at = None; }
+                        RefreshResult::Failed => {} // deadline unchanged: keep the alarms
                     }
                 }
-            }
-        } else {
-            let stale = last_read
-                .as_ref()
-                .is_none_or(|(at, _)| now.duration_since(*at) >= REFRESH_WINDOW);
-            if stale
-                || retry_at.is_some_and(|at| now >= at)
-                || remaining(last_read.as_ref(), now).is_some_and(|left| left <= WARN_LEAD)
-            {
-                match client.session_deadline(&session).await {
-                    Ok(deadline) => {
+            },
+            _ = tick.tick() => {
+                // periodic sync with the data services API
+                match check_api(&client, &session).await {
+                    Status::SessionGone => return,
+                    Status::HibernatesIn(will_hibernate_in) => {
                         log::info!(
                             "Session {session} idle: {:?} until hibernation",
-                            deadline.time_to_hibernation
+                            will_hibernate_in,
                         );
-                        let alive_now = deadline.is_active;
-                        last_read = Some((Instant::now(), deadline));
-                        retry_at = None;
-                        if !alive_now {
-                            return;
-                        }
+                        (warn_at, close_at) = alarms(will_hibernate_in);
                     }
-                    Err(SessionError::SessionGone) => {
-                        log::info!("Session {session} is gone; stopping the timer");
-                        return;
+                    Status::Active => {
+                        warn_at = None;
+                        close_at = None;
                     }
-                    Err(SessionError::Failed(err)) => {
-                        log::warn!("Could not read the session deadline for {session}: {err:#}");
-                        retry_at = Some(now + REFRESH_WINDOW);
+                    Status::Unknown => {},
+                }
+            },
+            () = close_alarm => {
+                match check_api(&client, &session).await {
+                    Status::SessionGone => return,
+                    Status::Active => {
+                        warn_at = None;
+                        close_at = None;
                         continue;
                     }
-                }
-            }
-        }
-
-        let active = activity
-            .lock()
-            .expect("activity mutex poisoned")
-            .is_recent();
-        match decide(active, remaining(last_read.as_ref(), now)) {
-            TimerAction::Reset => {
-                last_read = None;
-                retry_at = None;
-            }
-            TimerAction::Nothing => {}
-            TimerAction::Warn(left) => {
-                log::debug!("Sending the idle warning for {session}: {left:?} left");
-                alerts.warn(&warning_line(left)).await;
-            }
-            TimerAction::RecheckAndClose => {
-                match client.session_deadline(&session).await {
-                    Ok(deadline) => {
-                        if connection.is_cancelled() {
-                            return;
+                    Status::HibernatesIn(will_hibernate_in) => {
+                        if will_hibernate_in > CLOSE_LEAD + COMPARISON_SLACK{
+                            let (new_warn, new_close) = alarms(will_hibernate_in);
+                            close_at = new_close;
+                            if will_hibernate_in > WARN_LEAD + COMPARISON_SLACK {
+                                warn_at = new_warn;
+                            }
+                            continue;
                         }
-                        if !deadline.is_active {
-                            return;
-                        }
-                        let due = deadline.time_to_hibernation == Some(Duration::ZERO);
-                        let inactive = !activity
-                            .lock()
-                            .expect("activity mutex poisoned")
-                            .is_recent();
-                        if due && inactive {
-                            alerts.disconnect(DISCONNECT_REASON).await;
-                            return;
-                        }
-                        // A zero that stays open would spin the loop; wait a window instead.
-                        last_read = if due {
-                            None
-                        } else {
-                            Some((Instant::now(), deadline))
-                        };
-                    }
-                    Err(SessionError::SessionGone) => {
-                        log::info!("Session {session} is gone; stopping the timer");
+                        alerts.disconnect(DISCONNECT_REASON).await;
                         return;
-                    }
-                    Err(SessionError::Failed(err)) => {
-                        log::warn!("Could not re-read the session deadline for {session}: {err:#}");
-                        retry_at = Some(now + REFRESH_WINDOW);
-                    }
+                    },
+                    Status::Unknown => {
+                        // Just re-trigger the alarm and hope that in the next retry the API call succeeds.
+                        close_at = Some(Instant::now() + RETRY_DELAY);
+                    },
                 }
-            }
+            },
+            () = warn_alarm => {
+                match check_api(&client, &session).await {
+                    // the session shut down
+                    Status::SessionGone => return,
+                    // the session became active or the request to check status failed
+                    Status::Active => {
+                        warn_at = None;
+                        close_at = None;
+                        continue;
+                    }
+                    Status::HibernatesIn(will_hibernate_in) => {
+                        if will_hibernate_in > WARN_LEAD + COMPARISON_SLACK{
+                            (warn_at, close_at) = alarms(will_hibernate_in);
+                            continue;
+                        }
+                        alerts.warn("the session will be hibernated soon").await;
+                        warn_at = None;
+                    },
+                    Status::Unknown => {
+                        // Just re-trigger the alarm and hope that in the next retry the API call succeeds.
+                        warn_at = Some(Instant::now() + RETRY_DELAY);
+                    },
+                }
+            },
         }
     }
-}
-
-fn remaining(last_read: Option<&(Instant, SessionDeadline)>, now: Instant) -> Option<Duration> {
-    let (read_at, deadline) = last_read?;
-    deadline
-        .time_to_hibernation
-        .map(|left| left.saturating_sub(now.duration_since(*read_at)))
-}
-
-fn next_wake(
-    last_read: Option<&(Instant, SessionDeadline)>,
-    last_touch: Option<Instant>,
-    idle_at: Option<Instant>,
-    retry_at: Option<Instant>,
-    active: bool,
-) -> Option<Instant> {
-    let now = Instant::now();
-    let mut wake = retry_at;
-    if active {
-        for candidate in [last_touch.map(|at| at + REFRESH_WINDOW), idle_at]
-            .into_iter()
-            .flatten()
-        {
-            wake = Some(wake.map_or(candidate, |current| current.min(candidate)));
-        }
-    } else if let Some((read_at, deadline)) = last_read {
-        if let Some(left) = deadline.time_to_hibernation {
-            let warn_at = *read_at + left.saturating_sub(WARN_LEAD);
-            if warn_at > now {
-                wake = Some(wake.map_or(warn_at, |current| current.min(warn_at)));
-            }
-            let deadline_at = *read_at + left;
-            // A past warning must not repeat; a past deadline needs a close recheck unless
-            // a failed read is backing off.
-            if deadline_at > now || retry_at.is_none() {
-                wake = Some(wake.map_or(deadline_at, |current| current.min(deadline_at)));
-            }
-        } else {
-            let candidate = now + REFRESH_WINDOW;
-            wake = Some(wake.map_or(candidate, |current| current.min(candidate)));
-        }
-    } else if retry_at.is_none() {
-        // Input may have just stopped: the first idle read is due now, not a window later.
-        wake = Some(now);
-    }
-    wake
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::activity::{Activity, REFRESH_WINDOW};
-    use crate::data_services::{SessionClient, SessionDeadline, SessionError, SessionResult};
+    use crate::activity::REFRESH_WINDOW;
+    use crate::data_services::{SessionClient, SessionError, SessionResult, SessionStatus};
     use color_eyre::eyre::eyre;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -299,10 +286,10 @@ mod tests {
             }
         }
 
-        fn session_deadline(
+        fn session_status(
             &self,
             _session: &str,
-        ) -> impl Future<Output = SessionResult<SessionDeadline>> + Send {
+        ) -> impl Future<Output = SessionResult<SessionStatus>> + Send {
             async move {
                 self.reads.fetch_add(1, Ordering::Relaxed);
                 let gate = self.read_gate.lock().unwrap().clone();
@@ -316,15 +303,15 @@ mod tests {
                     .pop_front()
                     .unwrap_or(Scripted::Ok)
                 {
-                    Scripted::Ok => Ok(SessionDeadline {
+                    Scripted::Ok => Ok(SessionStatus {
                         time_to_hibernation: Some(20 * MIN),
                         is_active: true,
                     }),
-                    Scripted::Deadline(remaining) => Ok(SessionDeadline {
+                    Scripted::Deadline(remaining) => Ok(SessionStatus {
                         time_to_hibernation: remaining,
                         is_active: true,
                     }),
-                    Scripted::NotAlive => Ok(SessionDeadline {
+                    Scripted::NotAlive => Ok(SessionStatus {
                         time_to_hibernation: Some(Duration::ZERO),
                         is_active: false,
                     }),
@@ -376,8 +363,7 @@ mod tests {
 
     struct Timer {
         fake: Arc<FakeClient>,
-        activity: Arc<Mutex<Activity>>,
-        notify: Arc<Notify>,
+        _notify: Arc<Notify>,
         connection: CancellationToken,
         alerts: Arc<FakeAlerts>,
         handle: JoinHandle<()>,
@@ -386,22 +372,19 @@ mod tests {
     impl Timer {
         async fn start() -> Self {
             let fake = FakeClient::new();
-            let activity = Arc::new(Mutex::new(Activity::default()));
             let notify = Arc::new(Notify::new());
             let connection = CancellationToken::new();
             let alerts = Arc::new(FakeAlerts::default());
             let handle = tokio::spawn(run_timer(
                 fake.clone(),
                 "s1".to_string(),
-                activity.clone(),
                 notify.clone(),
                 connection.clone(),
                 alerts.clone(),
             ));
             Timer {
                 fake,
-                activity,
-                notify,
+                _notify: notify,
                 connection,
                 alerts,
                 handle,
@@ -409,15 +392,6 @@ mod tests {
         }
 
         async fn input(&self) {
-            let reopened = {
-                let mut activity = self.activity.lock().unwrap();
-                let reopened = !activity.is_recent();
-                activity.touch();
-                reopened
-            };
-            if reopened {
-                self.notify.notify_one();
-            }
             tokio::task::yield_now().await;
             tokio::task::yield_now().await;
         }

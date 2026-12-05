@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::Settings;
-use crate::activity::Activity;
 #[cfg(test)]
 use crate::activity::REFRESH_WINDOW;
 use crate::data_services::Client;
@@ -141,7 +140,6 @@ pub struct ProxyHandler {
     channels: HashMap<ChannelId, mpsc::Sender<SshMsg>>,
     client: Arc<Client>,
     auth_key: Option<Arc<PrivateKey>>,
-    activity: Arc<Mutex<Activity>>,
     activity_notify: Arc<Notify>,
     // Used to shut down the background activity tracking when the SSH connection is closed.
     connection: CancellationToken,
@@ -157,7 +155,6 @@ impl ProxyHandler {
             channels: HashMap::new(),
             client: Arc::new(client),
             auth_key: None,
-            activity: Arc::new(Mutex::new(Activity::default())),
             activity_notify: Arc::new(Notify::new()),
             connection: CancellationToken::new(),
             timer_started: Arc::new(AtomicBool::new(false)),
@@ -250,15 +247,7 @@ impl ProxyHandler {
     }
 
     fn touch(&self) {
-        // A poison means a panic unwound through this per-connection lock, which nothing
-        // guarded here can cause: a poison is a bug, so fail loudly rather than hide it.
-        let mut activity = self.activity.lock().expect("activity mutex poisoned");
-        let reopened = !activity.is_recent();
-        activity.touch();
-        drop(activity);
-        if reopened {
-            self.activity_notify.notify_one();
-        }
+        self.activity_notify.notify_one();
     }
 
     /// A tunnel-only connection (`ssh -N -L`) never opens a session channel, so a timer started
@@ -273,7 +262,6 @@ impl ProxyHandler {
         crate::timer::spawn_timer(
             self.client.clone(),
             target.host.clone(),
-            self.activity.clone(),
             self.activity_notify.clone(),
             self.connection.clone(),
             Arc::new(ClientAlerts {
@@ -635,7 +623,6 @@ impl server::Server for ProxyHandler {
     type Handler = Self;
     fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
         let mut client = self.clone();
-        client.activity = Arc::new(Mutex::new(Activity::default()));
         client.activity_notify = Arc::new(Notify::new());
         client.connection = CancellationToken::new();
         client.timer_started = Arc::new(AtomicBool::new(false));
@@ -745,12 +732,7 @@ async fn test_touch_signals_only_after_the_window() {
     let mut template = test_handler();
     let handler = template.new_client(None);
     let notify = handler.activity_notify.clone();
-    assert!(
-        !handler.activity.lock().unwrap().is_recent(),
-        "no input yet"
-    );
     handler.touch();
-    assert!(handler.activity.lock().unwrap().is_recent());
     tokio::time::timeout(Duration::from_millis(50), notify.notified())
         .await
         .expect("opening the window signals");
@@ -762,7 +744,6 @@ async fn test_touch_signals_only_after_the_window() {
         "input inside the window does not signal"
     );
     tokio::time::advance(REFRESH_WINDOW).await;
-    assert!(!handler.activity.lock().unwrap().is_recent());
     handler.touch();
     tokio::time::timeout(Duration::from_millis(50), notify.notified())
         .await
@@ -775,20 +756,10 @@ async fn test_connections_do_not_share_activity() {
     let first = template.new_client(None);
     let second = template.new_client(None);
     let first_notify = first.activity_notify.clone();
-    assert!(!first.activity.lock().unwrap().is_recent());
-    assert!(!second.activity.lock().unwrap().is_recent());
     first.touch();
     tokio::time::timeout(Duration::from_millis(50), first_notify.notified())
         .await
         .expect("the first connection signals");
-    assert!(
-        first.activity.lock().unwrap().is_recent(),
-        "the first connection has its own window"
-    );
-    assert!(
-        !second.activity.lock().unwrap().is_recent(),
-        "the second connection starts closed"
-    );
     second.touch();
     tokio::time::timeout(Duration::from_millis(50), second.activity_notify.notified())
         .await
