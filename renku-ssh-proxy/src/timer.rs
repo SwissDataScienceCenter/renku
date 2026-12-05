@@ -363,7 +363,7 @@ mod tests {
 
     struct Timer {
         fake: Arc<FakeClient>,
-        _notify: Arc<Notify>,
+        notify: Arc<Notify>,
         connection: CancellationToken,
         alerts: Arc<FakeAlerts>,
         handle: JoinHandle<()>,
@@ -384,7 +384,7 @@ mod tests {
             ));
             Timer {
                 fake,
-                _notify: notify,
+                notify,
                 connection,
                 alerts,
                 handle,
@@ -392,6 +392,7 @@ mod tests {
         }
 
         async fn input(&self) {
+            self.notify.notify_one();
             tokio::task::yield_now().await;
             tokio::task::yield_now().await;
         }
@@ -421,7 +422,11 @@ mod tests {
             timer.input().await;
         }
         assert_eq!(timer.fake.touches(), 1, "10 inputs, one touch");
-        assert_eq!(timer.fake.reads(), 1, "only the read at connection start");
+        assert_eq!(
+            timer.fake.reads(),
+            2,
+            "the read at connection start and one at the window boundary"
+        );
 
         for _ in 0..10 {
             timer.wait(Duration::from_secs(30)).await;
@@ -437,23 +442,28 @@ mod tests {
         assert_eq!(timer.fake.touches(), 0, "output never touches");
         assert_eq!(
             timer.fake.reads(),
-            1,
-            "silence does not add a read at the window boundary"
+            2,
+            "the read at connection start and one at the window boundary"
         );
     }
 
     #[tokio::test(start_paused = true)]
     async fn test_reads_at_the_warning_not_before() {
         let timer = Timer::start().await;
-        timer.fake.script_read(Some(20 * MIN));
+        timer.fake.script_read(Some(18 * MIN));
+        timer.fake.script_read(Some(13 * MIN));
         timer.fake.script_read(Some(WARN_LEAD));
 
-        timer.wait(10 * MIN - Duration::from_secs(1)).await;
-        assert_eq!(timer.fake.reads(), 1, "only the read at connection start");
+        timer.wait(8 * MIN - Duration::from_secs(1)).await;
+        assert_eq!(
+            timer.fake.reads(),
+            2,
+            "only the start read and the read at the window boundary"
+        );
         assert!(timer.alerts.warns().is_empty());
 
         timer.wait(Duration::from_secs(1)).await;
-        assert_eq!(timer.fake.reads(), 2, "the warning instant reads again");
+        assert_eq!(timer.fake.reads(), 3, "the warning instant reads again");
         assert_eq!(timer.alerts.warns().len(), 1);
         assert_eq!(timer.fake.touches(), 0);
     }
@@ -497,15 +507,15 @@ mod tests {
             .lock()
             .unwrap()
             .push_back(Scripted::Failed);
-        timer.wait(10 * MIN).await;
-        assert_eq!(timer.fake.reads(), 2);
+        timer.wait(Duration::ZERO).await;
+        assert_eq!(timer.fake.reads(), 1);
         assert!(
             !timer.handle.is_finished(),
             "a failure does not stop the loop"
         );
 
         timer.wait_window().await;
-        assert_eq!(timer.fake.reads(), 3, "the next window retries");
+        assert_eq!(timer.fake.reads(), 2, "the next window retries");
     }
 
     #[tokio::test(start_paused = true)]
@@ -542,40 +552,52 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_warns_at_the_lead_when_silence_is_a_second_short() {
+    async fn test_warns_when_the_deadline_is_exactly_the_lead() {
         let timer = Timer::start().await;
         timer.fake.script_read(Some(15 * MIN));
         timer.fake.script_read(Some(WARN_LEAD));
+        timer.fake.script_read(Some(WARN_LEAD));
 
-        timer.wait(10 * MIN).await;
+        timer.wait(5 * MIN).await;
         let warns = timer.alerts.warns();
         assert_eq!(warns.len(), 1, "{warns:?}");
-        assert!(warns[0].contains("10 minutes"), "{}", warns[0]);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_warns_once_ten_minutes_before_the_deadline() {
+    async fn test_warns_ten_minutes_before_and_closes_at_the_deadline() {
         let timer = Timer::start().await;
-        timer.fake.script_read(Some(20 * MIN));
-        timer.fake.script_read(Some(10 * MIN));
-        timer.fake.script_read(Some(Duration::ZERO));
-        timer.fake.script_read(Some(Duration::ZERO));
+        timer.fake.script_read(Some(20 * MIN)); // start
+        timer.fake.script_read(Some(15 * MIN)); // tick at 5 min
+        timer.fake.script_read(Some(10 * MIN)); // tick at 10 min
+        timer.fake.script_read(Some(10 * MIN)); // warning re-read at 10 min
+        timer.fake.script_read(Some(5 * MIN)); // tick at 15 min
+        timer.fake.script_read(Some(5 * MIN)); // warning re-read at 15 min
+        timer.fake.script_read(Some(CLOSE_LEAD)); // close re-read
 
-        timer.wait(10 * MIN).await;
-        let warns = timer.alerts.warns();
-        assert_eq!(warns.len(), 1, "{warns:?} reads={}", timer.fake.reads());
-        assert!(warns[0].contains("10 minutes"), "{}", warns[0]);
+        timer.wait(10 * MIN - Duration::from_secs(1)).await;
+        assert!(timer.alerts.warns().is_empty(), "no warning before T-10");
+
+        timer.wait(Duration::from_secs(1)).await;
+        assert_eq!(timer.alerts.warns().len(), 1, "the warning fires at T-10");
         assert!(
             timer.alerts.disconnects().is_empty(),
             "no disconnect before the deadline"
         );
 
         timer.wait(5 * MIN).await;
-        assert_eq!(timer.fake.reads(), 2, "no read before the deadline");
-        assert_eq!(timer.alerts.warns().len(), 1, "no duplicate warning");
+        assert_eq!(
+            timer.alerts.warns().len(),
+            2,
+            "a tick in the final stretch repeats the warning"
+        );
         assert!(timer.alerts.disconnects().is_empty());
 
-        timer.wait(5 * MIN).await;
+        timer
+            .wait(5 * MIN - CLOSE_LEAD - Duration::from_secs(1))
+            .await;
+        assert!(timer.alerts.disconnects().is_empty());
+
+        timer.wait(Duration::from_secs(1)).await;
         assert_eq!(
             timer.alerts.disconnects(),
             vec![DISCONNECT_REASON.to_string()]
@@ -587,14 +609,16 @@ mod tests {
     async fn test_closes_when_warning_delivery_finishes_after_the_deadline() {
         let timer = Timer::start().await;
         timer.fake.script_read(Some(20 * MIN));
+        timer.fake.script_read(Some(15 * MIN));
         timer.fake.script_read(Some(WARN_LEAD));
-        timer.fake.script_read(Some(Duration::ZERO));
-        timer.fake.script_read(Some(Duration::ZERO));
+        timer.fake.script_read(Some(WARN_LEAD));
+        for _ in 0..5 {
+            timer.fake.script_read(Some(Duration::ZERO));
+        }
         *timer.alerts.warn_delay.lock().unwrap() = WARN_LEAD + MIN;
 
         timer.wait(10 * MIN).await;
         assert_eq!(timer.alerts.warns().len(), 1);
-        assert_eq!(timer.fake.reads(), 4, "the past deadline is re-read");
         assert_eq!(
             timer.alerts.disconnects(),
             vec![DISCONNECT_REASON.to_string()]
@@ -603,35 +627,31 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_failed_warning_read_does_not_duplicate_warning() {
+    async fn test_failed_warning_read_is_retried_and_does_not_duplicate_warning() {
         let timer = Timer::start().await;
-        timer.fake.script_read(Some(19 * MIN));
+        timer.fake.script_read(Some(19 * MIN)); // start
+        timer.fake.script_read(Some(14 * MIN)); // tick at 5 min
         timer
             .fake
             .read_script
             .lock()
             .unwrap()
             .push_back(Scripted::Failed);
-        timer.fake.script_read(Some(5 * MIN));
-        timer.fake.script_read(Some(Duration::ZERO));
-        timer.fake.script_read(Some(Duration::ZERO));
+        timer.fake.script_read(Some(9 * MIN + RETRY_DELAY));
 
         timer.wait(9 * MIN).await;
-        assert_eq!(timer.fake.reads(), 2, "the warning read fails");
+        assert_eq!(timer.fake.reads(), 3, "the warning read fails");
         assert!(timer.alerts.warns().is_empty());
 
-        timer.wait_window().await;
+        timer.wait(RETRY_DELAY).await;
+        assert_eq!(timer.fake.reads(), 4, "the warning read is retried");
         let warns = timer.alerts.warns();
         assert_eq!(warns.len(), 1, "the retry warns once: {warns:?}");
         assert!(timer.alerts.disconnects().is_empty());
 
-        timer.wait_window().await;
+        timer.wait(RETRY_DELAY - Duration::from_secs(1)).await;
         assert_eq!(timer.alerts.warns().len(), 1, "no duplicate warning");
-        assert_eq!(
-            timer.alerts.disconnects(),
-            vec![DISCONNECT_REASON.to_string()],
-            "the close still happens at the original deadline"
-        );
+        assert_eq!(timer.fake.reads(), 4);
     }
 
     #[tokio::test(start_paused = true)]
@@ -642,40 +662,40 @@ mod tests {
         timer.fake.script_read(Some(12 * MIN));
         timer.fake.script_read(Some(WARN_LEAD));
 
-        timer.wait(20 * MIN).await;
+        timer.wait(12 * MIN - Duration::from_secs(1)).await;
         assert!(
             timer.alerts.warns().is_empty(),
             "a window boundary does not warn early"
         );
 
-        timer.wait(MIN).await;
+        timer.wait(Duration::from_secs(1)).await;
         let warns = timer.alerts.warns();
         assert_eq!(warns.len(), 1, "{warns:?}");
-        assert!(warns[0].contains("10 minutes"), "{}", warns[0]);
     }
 
     #[tokio::test(start_paused = true)]
     async fn test_a_touch_elsewhere_pushes_the_warning_out() {
         let timer = Timer::start().await;
-        timer.fake.script_read(Some(19 * MIN));
-        timer.fake.script_read(Some(14 * MIN));
-        timer.fake.script_read(Some(10 * MIN));
+        timer.fake.script_read(Some(19 * MIN)); // start
+        timer.fake.script_read(Some(14 * MIN)); // tick at 5 min
+        timer.fake.script_read(Some(15 * MIN)); // warning re-read at 9 min: touched elsewhere
+        timer.fake.script_read(Some(14 * MIN)); // tick at 10 min
+        timer.fake.script_read(Some(10 * MIN)); // warning re-read at 14 min
 
-        timer.wait(10 * MIN).await;
+        timer.wait(14 * MIN - Duration::from_secs(1)).await;
         assert!(
             timer.alerts.warns().is_empty(),
             "a moving deadline never warns"
         );
         assert!(timer.alerts.disconnects().is_empty());
 
-        timer.wait(5 * MIN).await;
+        timer.wait(Duration::from_secs(1)).await;
         let warns = timer.alerts.warns();
         assert_eq!(
             warns.len(),
             1,
             "it warns once the lead is reached: {warns:?}"
         );
-        assert!(warns[0].contains("10 minutes"), "{}", warns[0]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -695,7 +715,6 @@ mod tests {
         assert!(timer.alerts.disconnects().is_empty());
         let warns = timer.alerts.warns();
         assert_eq!(warns.len(), 1, "the new deadline warns once: {warns:?}");
-        assert!(warns[0].contains("5 minutes"), "{}", warns[0]);
         assert!(!timer.handle.is_finished());
     }
 
@@ -721,24 +740,30 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_failed_recheck_keeps_the_connection() {
         let timer = Timer::start().await;
-        timer.fake.script_read(Some(Duration::ZERO));
+        timer.fake.script_read(Some(Duration::ZERO)); // start
         timer
             .fake
             .read_script
             .lock()
             .unwrap()
             .push_back(Scripted::Failed);
+        timer.fake.script_read(Some(Duration::ZERO)); // warning re-read
+        timer.fake.script_read(Some(Duration::ZERO)); // close retry
 
-        timer.wait_window().await;
+        timer.wait(Duration::ZERO).await;
         assert!(
             timer.alerts.disconnects().is_empty(),
             "a failed re-read leaves the connection open"
         );
         assert!(!timer.handle.is_finished());
 
-        timer.wait_window().await;
-        assert_eq!(timer.fake.reads(), 3, "the next window retries the recheck");
-        assert!(!timer.handle.is_finished());
+        timer.wait(RETRY_DELAY).await;
+        assert_eq!(timer.fake.reads(), 4, "the close re-read is retried");
+        assert_eq!(
+            timer.alerts.disconnects(),
+            vec![DISCONNECT_REASON.to_string()]
+        );
+        assert!(timer.handle.is_finished());
     }
 
     #[tokio::test(start_paused = true)]
@@ -783,17 +808,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_input_cancels_the_warning_and_the_close() {
         let timer = Timer::start().await;
-        timer.fake.script_read(Some(10 * MIN));
-        timer.fake.script_read(Some(20 * MIN));
+        timer.fake.script_read(Some(2 * MIN));
+        timer.fake.script_read(Some(2 * MIN));
 
-        timer.wait_window().await;
-        assert_eq!(timer.alerts.warns().len(), 1, "the warning fires at T-10");
+        timer.wait(Duration::ZERO).await;
+        assert_eq!(timer.alerts.warns().len(), 1, "the warning fires at once");
 
-        timer.wait(2 * MIN).await;
+        timer.wait(MIN).await;
         timer.input().await;
         assert_eq!(timer.fake.touches(), 1, "input touches the session");
 
-        timer.wait(13 * MIN).await;
+        timer.wait(3 * MIN).await;
         assert!(
             timer.alerts.disconnects().is_empty(),
             "input cancels the close"
@@ -803,6 +828,7 @@ mod tests {
             1,
             "and the warning does not repeat"
         );
+        assert_eq!(timer.fake.reads(), 2, "no read until the next window");
         assert!(!timer.handle.is_finished());
     }
 

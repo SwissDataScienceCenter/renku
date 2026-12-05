@@ -398,12 +398,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_deadline_unparseable_timestamps_are_none() {
+    async fn test_deadline_unparseable_timestamp_is_a_failure() {
         let body = r#"{"lastInteraction":"not-a-date","status":{"state":"running","will_hibernate_at":"13 o'clock"}}"#
             .to_string();
-        let deadline = deadline_response(body, 200).await.unwrap();
-        assert_eq!(deadline.time_to_hibernation, None);
-        assert!(deadline.is_active);
+        let result = deadline_response(body, 200).await;
+        assert!(
+            matches!(result, Err(SessionError::Failed(_))),
+            "an unparseable deadline is a failed read, not a missing deadline"
+        );
     }
 
     #[tokio::test]

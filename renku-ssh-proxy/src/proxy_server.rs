@@ -6,8 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::Settings;
-#[cfg(test)]
-use crate::activity::REFRESH_WINDOW;
 use crate::data_services::Client;
 use color_eyre::eyre::{OptionExt, Result};
 use russh::keys::ssh_key::{HashAlg, PublicKey};
@@ -728,26 +726,19 @@ fn test_handler() -> ProxyHandler {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_touch_signals_only_after_the_window() {
+async fn test_every_touch_signals_the_timer() {
+    // Throttling touches to one per window is the timer's job, not the handler's.
     let mut template = test_handler();
     let handler = template.new_client(None);
     let notify = handler.activity_notify.clone();
     handler.touch();
     tokio::time::timeout(Duration::from_millis(50), notify.notified())
         .await
-        .expect("opening the window signals");
-    handler.touch();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), notify.notified())
-            .await
-            .is_err(),
-        "input inside the window does not signal"
-    );
-    tokio::time::advance(REFRESH_WINDOW).await;
+        .expect("the first input signals");
     handler.touch();
     tokio::time::timeout(Duration::from_millis(50), notify.notified())
         .await
-        .expect("input after the window signals again");
+        .expect("input inside the window signals too");
 }
 
 #[tokio::test(start_paused = true)]
