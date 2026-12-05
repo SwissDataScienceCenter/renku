@@ -28,12 +28,11 @@ pub(crate) fn spawn_timer<C: SessionClient + 'static, A: SessionAlerts + 'static
     tokio::spawn(run_timer(client, session, notify, connection, alerts));
 }
 
-fn alarms(will_hibernate_in: Duration) -> (Option<Instant>, Option<Instant>) {
-    let now = Instant::now();
-    (
-        Some(now + will_hibernate_in.saturating_sub(WARN_LEAD)),
-        Some(now + will_hibernate_in.saturating_sub(CLOSE_LEAD)),
-    )
+/// When to warn and when to close for a session that hibernates at `hibernates_at`. Either may
+/// already be in the past, in which case it fires at once.
+fn alarms(hibernates_at: Instant) -> (Option<Instant>, Option<Instant>) {
+    let before = |lead| hibernates_at.checked_sub(lead).unwrap_or_else(Instant::now);
+    (Some(before(WARN_LEAD)), Some(before(CLOSE_LEAD)))
 }
 
 #[derive(Debug)]
@@ -43,20 +42,77 @@ enum RefreshResult {
     Failed,
 }
 
-///Helper around touch to avoid repeating code
-async fn refresh_api<C: SessionClient>(client: &Arc<C>, session: &str) -> RefreshResult {
-    match client.touch_session(session).await {
-        Ok(()) => log::debug!("Touched the session for {session}"),
+/// What the timer tracks about user input to decide when to report it to Renku: when input
+/// happened and whether Renku knows about it, never the input itself.
+#[derive(Default)]
+struct InputTimes {
+    /// When we last received user input through the SSH connection.
+    last_input: Option<Instant>,
+    /// Whether `last_input` is newer than anything Renku knows about. Cleared when the
+    /// proxy reports it, or when Renku already has a later interaction from somewhere else
+    /// (another connection, the Renku UI).
+    has_unreported_input: bool,
+    /// When the proxy last sent a report to Renku, whether it succeeded or not.
+    last_report_sent_at: Option<Instant>,
+}
+
+impl InputTimes {
+    /// Whether input arriving at `now` should be reported right away: only if no report was
+    /// sent in the last `REFRESH_WINDOW`. Otherwise it waits for the next tick or alarm.
+    fn should_refresh_now(&self, now: Instant) -> bool {
+        self.last_report_sent_at
+            .is_none_or(|sent_at| now - sent_at >= REFRESH_WINDOW)
+    }
+}
+
+/// Tells Renku that the user interacted with the session at `input_at`.
+async fn refresh_session<C: SessionClient>(
+    client: &Arc<C>,
+    session: &str,
+    input_at: Instant,
+) -> RefreshResult {
+    match client.touch_session(session, input_at).await {
+        Ok(()) => {
+            log::debug!("Touched the session for {session}");
+            RefreshResult::Ok
+        }
         Err(SessionError::SessionGone) => {
             log::info!("Session {session} is gone; stopping the timer");
-            return RefreshResult::SessionGone;
+            RefreshResult::SessionGone
         }
         Err(SessionError::Failed(err)) => {
             log::warn!("Could not touch the session for {session}: {err:#}");
-            return RefreshResult::Failed;
+            RefreshResult::Failed
         }
     }
-    RefreshResult::Ok
+}
+
+/// Reports the last input if Renku does not know about it yet. Returns None when nothing was
+/// sent: there was no unreported input, or Renku's own last interaction
+/// (`renku_last_interaction`) is at least as recent. In that case nothing is sent because data-services stores whatever it
+/// gets, and an older time would move the session's deadline backwards. Pass None for
+/// `renku_last_interaction` when it is not known; the input is then always reported.
+async fn maybe_refresh_session<C: SessionClient>(
+    client: &Arc<C>,
+    session: &str,
+    input_times: &mut InputTimes,
+    renku_last_interaction: Option<Instant>,
+) -> Option<RefreshResult> {
+    if !input_times.has_unreported_input {
+        return None;
+    }
+    let now = Instant::now();
+    let input_at = input_times.last_input?;
+    if renku_last_interaction.is_some_and(|renku_at| renku_at >= input_at) {
+        input_times.has_unreported_input = false;
+        return None;
+    }
+    input_times.last_report_sent_at = Some(now);
+    let result = refresh_session(client, session, input_at).await;
+    if let RefreshResult::Ok = result {
+        input_times.has_unreported_input = false;
+    }
+    Some(result)
 }
 
 /// The status of the session coming from the API.
@@ -66,26 +122,26 @@ enum Status {
     SessionGone,
     /// request or parsing failed
     Unknown,
-    /// not idle: no hibernates in
-    Active,
-    /// idle with hibernates in set
-    HibernatesIn(Duration),
+    /// The session runs. `hibernates_at` is None when it is not idle.
+    Running {
+        hibernates_at: Option<Instant>,
+        last_interaction: Option<Instant>,
+    },
 }
 
 async fn check_api<C: SessionClient>(client: &Arc<C>, session: &str) -> Status {
     match client.session_status(session).await {
         Ok(SessionStatus {
-            is_active: false,
-            time_to_hibernation: _,
+            is_active: false, ..
         }) => Status::SessionGone,
         Ok(SessionStatus {
             is_active: true,
-            time_to_hibernation: None,
-        }) => Status::Active,
-        Ok(SessionStatus {
-            is_active: true,
-            time_to_hibernation: Some(hibernates_in),
-        }) => Status::HibernatesIn(hibernates_in),
+            will_hibernate_at: hibernates_at,
+            last_interaction,
+        }) => Status::Running {
+            hibernates_at,
+            last_interaction,
+        },
         Err(SessionError::SessionGone) => {
             log::info!("Session {session} is gone; stopping the timer");
             Status::SessionGone
@@ -114,6 +170,10 @@ pub(crate) async fn run_timer<C: SessionClient, A: SessionAlerts>(
     }
 }
 
+/// Renku decides idleness from the last interaction it is told about. Keystrokes are reported
+/// on the leading edge (the first one after a quiet window, as "now") and on the trailing edge
+/// (at every tick or alarm, the last one with its real time), so Renku's copy is at most one
+/// window behind the user and never ahead of them.
 async fn timer_loop<C: SessionClient, A: SessionAlerts>(
     client: Arc<C>,
     session: String,
@@ -125,8 +185,7 @@ async fn timer_loop<C: SessionClient, A: SessionAlerts>(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut warn_at: Option<Instant> = None;
     let mut close_at: Option<Instant> = None;
-    // when the session was last patched to keep it active
-    let mut last_refresh: Option<Instant> = None;
+    let mut input_times = InputTimes::default();
     loop {
         let warn_alarm = async {
             match warn_at {
@@ -140,87 +199,104 @@ async fn timer_loop<C: SessionClient, A: SessionAlerts>(
                 None => std::future::pending().await, // never fires
             }
         };
+        // Macro to keep avoiding the repetition of this code after every session refresh with the API.
+        // Used to reset the alarms or cancel the timer if the session is gone.
+        macro_rules! handle_refresh_result {
+            ($result:expr) => {
+                match $result {
+                    Some(RefreshResult::SessionGone) => return,
+                    Some(RefreshResult::Ok) => {
+                        warn_at = None;
+                        close_at = None;
+                        continue;
+                    }
+                    Some(RefreshResult::Failed) | None => {}
+                }
+            };
+        }
         tokio::select! {
             biased;
             () = notify.notified() => {
                 // user activity occurred: refresh the session with the API
                 let now = Instant::now();
-                if last_refresh.is_none_or(|at| now - at >= REFRESH_WINDOW) {
-                    last_refresh = Some(now);
-                    match refresh_api(&client, &session).await {
-                        RefreshResult::SessionGone => return,
-                        RefreshResult::Ok => { warn_at = None; close_at = None; }
-                        RefreshResult::Failed => {} // deadline unchanged: keep the alarms
-                    }
+                input_times.last_input = Some(now);
+                input_times.has_unreported_input = true;
+                if input_times.should_refresh_now(now) {
+                    handle_refresh_result!(maybe_refresh_session(&client, &session, &mut input_times, None).await);
                 }
             },
             _ = tick.tick() => {
                 // periodic sync with the data services API
-                match check_api(&client, &session).await {
+                let (hibernates_at, last_interaction) = match check_api(&client, &session).await {
                     Status::SessionGone => return,
-                    Status::HibernatesIn(will_hibernate_in) => {
+                    Status::Unknown => continue, // deadline unknown: keep the alarms
+                    Status::Running { hibernates_at, last_interaction } => (hibernates_at, last_interaction),
+                };
+                handle_refresh_result!(maybe_refresh_session(&client, &session, &mut input_times, last_interaction).await);
+                match hibernates_at {
+                    Some(hibernates_at) => {
                         log::info!(
-                            "Session {session} idle: {:?} until hibernation",
-                            will_hibernate_in,
+                            "Session {session} is idle: {:?} until hibernation",
+                            hibernates_at.saturating_duration_since(Instant::now()),
                         );
-                        (warn_at, close_at) = alarms(will_hibernate_in);
+                        (warn_at, close_at) = alarms(hibernates_at);
                     }
-                    Status::Active => {
+                    None => {
                         warn_at = None;
                         close_at = None;
                     }
-                    Status::Unknown => {},
                 }
             },
             () = close_alarm => {
-                match check_api(&client, &session).await {
+                let (hibernates_at, last_interaction) = match check_api(&client, &session).await {
                     Status::SessionGone => return,
-                    Status::Active => {
-                        warn_at = None;
-                        close_at = None;
-                        continue;
-                    }
-                    Status::HibernatesIn(will_hibernate_in) => {
-                        if will_hibernate_in > CLOSE_LEAD + COMPARISON_SLACK{
-                            let (new_warn, new_close) = alarms(will_hibernate_in);
-                            close_at = new_close;
-                            if will_hibernate_in > WARN_LEAD + COMPARISON_SLACK {
-                                warn_at = new_warn;
-                            }
-                            continue;
-                        }
-                        alerts.disconnect(DISCONNECT_REASON).await;
-                        return;
-                    },
                     Status::Unknown => {
                         // Just re-trigger the alarm and hope that in the next retry the API call succeeds.
                         close_at = Some(Instant::now() + RETRY_DELAY);
-                    },
-                }
-            },
-            () = warn_alarm => {
-                match check_api(&client, &session).await {
-                    // the session shut down
-                    Status::SessionGone => return,
-                    // the session became active or the request to check status failed
-                    Status::Active => {
-                        warn_at = None;
-                        close_at = None;
                         continue;
                     }
-                    Status::HibernatesIn(will_hibernate_in) => {
-                        if will_hibernate_in > WARN_LEAD + COMPARISON_SLACK{
-                            (warn_at, close_at) = alarms(will_hibernate_in);
-                            continue;
-                        }
-                        alerts.warn("the session will be hibernated soon").await;
-                        warn_at = None;
-                    },
+                    Status::Running { hibernates_at, last_interaction } => (hibernates_at, last_interaction),
+                };
+                handle_refresh_result!(maybe_refresh_session(&client, &session, &mut input_times, last_interaction).await);
+                let Some(hibernates_at) = hibernates_at else {
+                    warn_at = None;
+                    close_at = None;
+                    continue;
+                };
+                let now = Instant::now();
+                if hibernates_at > now + CLOSE_LEAD + COMPARISON_SLACK {
+                    let (new_warn, new_close) = alarms(hibernates_at);
+                    close_at = new_close;
+                    if hibernates_at > now + WARN_LEAD + COMPARISON_SLACK {
+                        warn_at = new_warn;
+                    }
+                    continue;
+                }
+                alerts.disconnect(DISCONNECT_REASON).await;
+                return;
+            },
+            () = warn_alarm => {
+                let (hibernates_at, last_interaction) = match check_api(&client, &session).await {
+                    Status::SessionGone => return,
                     Status::Unknown => {
                         // Just re-trigger the alarm and hope that in the next retry the API call succeeds.
                         warn_at = Some(Instant::now() + RETRY_DELAY);
-                    },
+                        continue;
+                    }
+                    Status::Running { hibernates_at, last_interaction } => (hibernates_at, last_interaction),
+                };
+                handle_refresh_result!(maybe_refresh_session(&client, &session, &mut input_times, last_interaction).await);
+                let Some(hibernates_at) = hibernates_at else {
+                    warn_at = None;
+                    close_at = None;
+                    continue;
+                };
+                if hibernates_at > Instant::now() + WARN_LEAD + COMPARISON_SLACK {
+                    (warn_at, close_at) = alarms(hibernates_at);
+                    continue;
                 }
+                alerts.warn("the session will be hibernated soon").await;
+                warn_at = None;
             },
         }
     }
@@ -253,18 +329,12 @@ mod tests {
         last_interaction: Instant,
     }
 
-    impl Renku {
-        fn remaining(&self) -> Duration {
-            self.idle_timeout
-                .saturating_sub(Instant::now() - self.last_interaction)
-        }
-    }
-
     /// Answers reads from the script first, then from the Renku model if one is set, and
     /// otherwise with a deadline 20 minutes out.
     #[derive(Default)]
     struct FakeClient {
-        touches: Mutex<Vec<Instant>>,
+        /// When each touch was sent, and the interaction time it reported.
+        touches: Mutex<Vec<(Instant, Instant)>>,
         /// When each read started.
         reads: Mutex<Vec<Instant>>,
         touch_script: Mutex<VecDeque<Scripted>>,
@@ -323,14 +393,20 @@ mod tests {
         reason = "`async fn` in a trait cannot state the `Send` bound `tokio::spawn` needs"
     )]
     impl SessionClient for FakeClient {
-        fn touch_session(&self, _session: &str) -> impl Future<Output = SessionResult<()>> + Send {
+        fn touch_session(
+            &self,
+            _session: &str,
+            input_at: Instant,
+        ) -> impl Future<Output = SessionResult<()>> + Send {
             async move {
-                self.touches.lock().unwrap().push(Instant::now());
+                let now = Instant::now();
+                self.touches.lock().unwrap().push((now, input_at));
                 let scripted = self.touch_script.lock().unwrap().pop_front();
                 match scripted.unwrap_or(Scripted::Ok) {
                     Scripted::Ok => {
+                        // Like data-services: whatever is sent is stored, even if older.
                         if let Some(renku) = self.renku.lock().unwrap().as_mut() {
-                            renku.last_interaction = Instant::now();
+                            renku.last_interaction = input_at;
                         }
                         Ok(())
                     }
@@ -356,27 +432,33 @@ mod tests {
                     tokio::time::sleep(delay).await;
                 }
                 let scripted = self.read_script.lock().unwrap().pop_front();
-                let modelled = || {
-                    self.renku
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .map_or(Scripted::Ok, |renku| {
-                            Scripted::Deadline(Some(renku.remaining()))
-                        })
-                };
-                match scripted.unwrap_or_else(modelled) {
-                    Scripted::Ok => Ok(SessionStatus {
-                        time_to_hibernation: Some(20 * MIN),
+                if scripted.is_none()
+                    && let Some(renku) = self.renku.lock().unwrap().as_ref()
+                {
+                    return Ok(SessionStatus {
+                        will_hibernate_at: Some(renku.last_interaction + renku.idle_timeout),
                         is_active: true,
+                        last_interaction: Some(renku.last_interaction),
+                    });
+                }
+                // Scripts say how much time is left; like the real client, convert to an
+                // `Instant` when the answer arrives.
+                let now = Instant::now();
+                match scripted.unwrap_or(Scripted::Ok) {
+                    Scripted::Ok => Ok(SessionStatus {
+                        will_hibernate_at: Some(now + 20 * MIN),
+                        is_active: true,
+                        last_interaction: None,
                     }),
                     Scripted::Deadline(remaining) => Ok(SessionStatus {
-                        time_to_hibernation: remaining,
+                        will_hibernate_at: remaining.map(|left| now + left),
                         is_active: true,
+                        last_interaction: None,
                     }),
                     Scripted::NotAlive => Ok(SessionStatus {
-                        time_to_hibernation: Some(Duration::ZERO),
+                        will_hibernate_at: Some(now),
                         is_active: false,
+                        last_interaction: None,
                     }),
                     Scripted::Gone => Err(SessionError::SessionGone),
                     Scripted::Failed => Err(SessionError::Failed(eyre!("read failed"))),
@@ -459,8 +541,22 @@ mod tests {
             at.iter().map(|at| *at - self.start).collect()
         }
 
+        /// When each touch was sent.
         fn touches(&self) -> Vec<Duration> {
-            self.since_start(&self.fake.touches.lock().unwrap())
+            let touches = self.fake.touches.lock().unwrap();
+            self.since_start(&touches.iter().map(|(sent, _)| *sent).collect::<Vec<_>>())
+        }
+
+        /// The interaction time each touch reported.
+        fn reported(&self) -> Vec<Duration> {
+            let touches = self.fake.touches.lock().unwrap();
+            self.since_start(&touches.iter().map(|(_, at)| *at).collect::<Vec<_>>())
+        }
+
+        /// Renku's last interaction, in the model.
+        fn renku_last_interaction(&self) -> Duration {
+            let renku = self.fake.renku.lock().unwrap();
+            renku.as_ref().unwrap().last_interaction - self.start
         }
 
         fn reads(&self) -> usize {
@@ -577,30 +673,30 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_input_after_a_window_refreshes_again() {
+    async fn test_input_after_a_quiet_window_refreshes_at_once() {
+        // Start off the tick grid so the tick at 5:00 has nothing to report.
         let timer = Timer::start();
+        timer.wait_until(MIN).await;
         timer.input().await;
         timer.wait(REFRESH_WINDOW - SEC).await;
         timer.input().await;
-        assert_eq!(
-            timer.touches(),
-            vec![Duration::ZERO],
-            "still inside the window"
-        );
+        assert_eq!(timer.touches(), vec![MIN], "still inside the window");
 
         timer.wait(SEC).await;
         timer.input().await;
-        assert_eq!(timer.touches(), vec![Duration::ZERO, REFRESH_WINDOW]);
+        assert_eq!(timer.touches(), vec![MIN, MIN + REFRESH_WINDOW]);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_input_touches_once_per_window() {
+    async fn test_input_inside_a_window_is_reported_at_the_next_tick() {
         let timer = Timer::start();
         for _ in 0..10 {
             timer.wait(30 * SEC).await;
             timer.input().await;
         }
-        assert_eq!(timer.touches().len(), 1, "10 inputs, one touch");
+        // The first input at once; the tick at 5:00 reports the last one before it, at 4:30.
+        assert_eq!(timer.touches(), vec![30 * SEC, 5 * MIN]);
+        assert_eq!(timer.reported(), vec![30 * SEC, 4 * MIN + 30 * SEC]);
         assert_eq!(
             timer.reads(),
             2,
@@ -611,7 +707,8 @@ mod tests {
             timer.wait(30 * SEC).await;
             timer.input().await;
         }
-        assert_eq!(timer.touches().len(), 2, "the next window touches again");
+        assert_eq!(timer.touches().len(), 3, "one report per window");
+        assert_eq!(timer.reported()[2], 9 * MIN + 30 * SEC);
     }
 
     #[tokio::test(start_paused = true)]
@@ -623,8 +720,15 @@ mod tests {
             timer.input().await;
             timer.wait(SEC).await;
         }
-        let expected: Vec<_> = (0..12).map(|i| i * REFRESH_WINDOW).collect();
+        // The tick at 60:00 reports the last keystroke, at 59:59.
+        let expected: Vec<_> = (0..=12).map(|i| i * REFRESH_WINDOW).collect();
         assert_eq!(timer.touches(), expected);
+        for (sent, at) in timer.touches().iter().zip(timer.reported()) {
+            assert!(
+                *sent - at <= SEC,
+                "Renku hears of the keystroke just before the tick"
+            );
+        }
         assert!(timer.warns().is_empty());
         assert!(timer.disconnects().is_empty());
     }
@@ -667,7 +771,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_failed_refresh_is_retried_after_a_window() {
+    async fn test_failed_refresh_is_retried_at_the_next_tick() {
         let timer = Timer::start();
         timer.fake.script_touch(Scripted::Failed);
 
@@ -677,32 +781,75 @@ mod tests {
 
         timer.wait(30 * SEC).await;
         timer.input().await;
-        assert_eq!(timer.touches().len(), 1, "no retry inside the window");
+        assert_eq!(timer.touches().len(), 1, "no retry on the next keystroke");
 
-        timer.wait(REFRESH_WINDOW).await;
-        timer.input().await;
-        assert_eq!(timer.touches().len(), 2, "the next window retries");
+        timer.wait_until(REFRESH_WINDOW).await;
+        assert_eq!(
+            timer.touches(),
+            vec![30 * SEC, REFRESH_WINDOW],
+            "the tick retries"
+        );
+        assert_eq!(timer.reported()[1], MIN, "with the last keystroke");
         assert!(!timer.is_finished());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_input_inside_a_window_is_not_reported() {
-        // Known trade-off: Renku hears about the first keystroke of a window only, so it can
-        // hibernate up to one window before "last keystroke + idle timeout".
+    async fn test_deadline_follows_the_last_keystroke() {
         let timer = Timer::start();
         timer.fake.renku(30 * MIN, 30 * MIN);
-        timer.input().await; // refreshes Renku at 0
+        timer.input().await; // reported at once
         timer.wait_until(4 * MIN).await;
-        timer.input().await; // inside the window: not reported
+        timer.input().await; // reported by the tick at 5:00, as 4:00
         assert_eq!(timer.touches(), vec![Duration::ZERO]);
 
-        timer.wait_until(30 * MIN).await;
+        timer.wait_until(5 * MIN).await;
+        assert_eq!(timer.reported(), vec![Duration::ZERO, 4 * MIN]);
+
+        timer.wait_until(35 * MIN).await;
         assert_eq!(
             timer.warns().first(),
-            Some(&(20 * MIN)),
-            "warned 10 min before 30 min after the refresh, not after the last keystroke"
+            Some(&(24 * MIN)),
+            "warned 10 min before 30 min after the last keystroke"
         );
-        assert_eq!(timer.disconnects(), vec![30 * MIN - CLOSE_LEAD]);
+        assert_eq!(timer.disconnects(), vec![34 * MIN - CLOSE_LEAD]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_short_timeout_does_not_warn_while_typing() {
+        // Regression: Renku used to hear of the first keystroke of a window only, so with a
+        // timeout under WARN_LEAD + REFRESH_WINDOW a tick could find less than WARN_LEAD left
+        // while the user was typing.
+        let timer = Timer::start();
+        timer.fake.renku(12 * MIN, 12 * MIN);
+        for _ in 0..(30 * 60) {
+            timer.input().await;
+            timer.wait(SEC).await;
+        }
+        assert!(timer.warns().is_empty(), "{:?}", timer.warns());
+        assert!(timer.disconnects().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_never_moves_the_interaction_backwards() {
+        let timer = Timer::start();
+        timer.fake.renku(60 * MIN, 60 * MIN);
+        timer.wait_until(MIN).await;
+        timer.input().await; // reported at once
+        timer.wait_until(2 * MIN).await;
+        timer.input().await; // waits for the tick
+        timer.wait_until(3 * MIN).await;
+        timer.fake.touch_elsewhere(); // the Renku UI, later than 2:00
+
+        timer.wait_until(6 * MIN).await;
+        assert_eq!(
+            timer.touches(),
+            vec![MIN],
+            "2:00 is older than what Renku has"
+        );
+        assert_eq!(timer.renku_last_interaction(), 3 * MIN);
+
+        timer.wait_until(11 * MIN).await;
+        assert_eq!(timer.touches(), vec![MIN], "and is not retried later");
     }
 
     // --- Alarm clearing on input ----------------------------------------------------------
@@ -732,24 +879,36 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_input_inside_the_window_keeps_the_alarms() {
-        // Renku's deadline only moves on a refresh, so input that is not reported must leave
-        // the warning and the close in place.
+    async fn test_input_inside_the_window_is_reported_at_the_close() {
+        // Renku's deadline only moves on a report, so input inside the window leaves the alarms
+        // in place; when the close fires, it reports the input instead of disconnecting.
         let timer = Timer::start();
         timer.fake.renku(7 * MIN, 7 * MIN);
         timer.wait_until(MIN).await;
-        timer.input().await; // refresh at 1:00, deadline 8:00
+        timer.input().await; // reported at 1:00, deadline 8:00
         timer.wait_until(5 * MIN).await; // tick: 3 min left, warns, close at 7:55
         assert_eq!(timer.warns().last(), Some(&(5 * MIN)));
 
         timer.wait_until(5 * MIN + 30 * SEC).await;
-        timer.input().await; // 4:30 after the refresh: not reported
+        timer.input().await; // 4:30 after the report: waits
         assert_eq!(timer.touches(), vec![MIN]);
 
         timer.wait_until(8 * MIN - CLOSE_LEAD - SEC).await;
-        assert!(timer.disconnects().is_empty());
+        assert_eq!(timer.touches(), vec![MIN], "the alarms survived the input");
         timer.wait(SEC).await;
-        assert_eq!(timer.disconnects(), vec![8 * MIN - CLOSE_LEAD]);
+        assert_eq!(timer.touches(), vec![MIN, 8 * MIN - CLOSE_LEAD]);
+        assert_eq!(timer.reported(), vec![MIN, 5 * MIN + 30 * SEC]);
+        assert!(
+            timer.disconnects().is_empty(),
+            "the close reported the input instead"
+        );
+
+        timer.wait_until(13 * MIN).await;
+        assert_eq!(
+            timer.disconnects(),
+            vec![12 * MIN + 30 * SEC - CLOSE_LEAD],
+            "7 min after the last keystroke"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -757,13 +916,19 @@ mod tests {
         let timer = Timer::start();
         timer.fake.script_read(Some(12 * MIN)); // tick: warn at 2:00
         timer.fake.script_read(Some(WARN_LEAD)); // warning re-read
-        timer.fake.script_touch(Scripted::Failed);
+        timer.fake.script_touch(Scripted::Failed); // at the input
+        timer.fake.script_touch(Scripted::Failed); // retried at the warning
 
         timer.wait_until(MIN).await;
         timer.input().await;
         assert_eq!(timer.touches().len(), 1);
 
         timer.wait_until(2 * MIN).await;
+        assert_eq!(
+            timer.touches().len(),
+            2,
+            "the warning retries the report first"
+        );
         assert_eq!(timer.warns(), vec![2 * MIN]);
     }
 
