@@ -54,7 +54,7 @@ fn since(at: Instant) -> Duration {
 /// Logs a warning if the session's idle threshold in Renku is too short for the timer to warn
 /// and close reliably. The threshold is not reported directly, so it is derived from the
 /// deadline and the last interaction it was computed from.
-fn warn_if_too_short_idle_threshold(
+fn log_if_too_short_idle_threshold(
     session: &str,
     hibernates_at: Option<Instant>,
     last_interaction: Option<Instant>,
@@ -220,7 +220,7 @@ async fn timer_loop<C: SessionClient, A: SessionAlerts>(
                     Status::Running { will_hibernate_at, last_interaction } => (will_hibernate_at, last_interaction),
                 };
                 if !check_short_idle_threshold {
-                    warn_if_too_short_idle_threshold(session, hibernates_at, last_interaction);
+                    log_if_too_short_idle_threshold(session, hibernates_at, last_interaction);
                     check_short_idle_threshold = true;
                 }
                 handle_refresh_result!(input_times.maybe_report_to_api(&*client, session, last_interaction).await);
@@ -332,11 +332,24 @@ async fn timer_loop<C: SessionClient, A: SessionAlerts>(
                     "Warning the client of session {session}: it hibernates in {:?}",
                     until(hibernates_at),
                 );
-                alerts.warn("the session will be hibernated soon").await;
+                alerts.warn(&warning_line(Instant::now() - hibernates_at)).await;
                 warn_at = None;
             },
         }
     }
+}
+
+fn warning_line(remaining: Duration) -> String {
+    let minutes = remaining.as_secs().div_ceil(60).max(1);
+    let unit = if minutes == 1 { "minute" } else { "minutes" };
+    format!(
+        "***************************\r\n\
+        ***** Message from Renku:\r\n\
+        ***** Your session is inactive and will be paused in {minutes} {unit}.\r\n\
+        ***** Any input or activity in the shell will keep it active.\r\n\
+        ***** You can press Ctrl+L to redraw the screen and clear this message.\r\n\
+        ***************************\r\n"
+    )
 }
 
 #[cfg(test)]
