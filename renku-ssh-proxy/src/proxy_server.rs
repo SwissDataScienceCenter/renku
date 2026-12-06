@@ -353,7 +353,8 @@ impl server::Handler for ProxyHandler {
         if !reply {
             self.touch();
         }
-        log::debug!("Sending data... {} bytes, reply={}", data.len(), reply);
+        // The log below will trigger for every key press and if left is really chatty.
+        log::trace!("Sending data... {} bytes, reply={}", data.len(), reply);
         self.forward(&channel, SshMsg::Data(data.to_vec())).await
     }
 
