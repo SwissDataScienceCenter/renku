@@ -1,4 +1,4 @@
-use crate::activity::REFRESH_WINDOW;
+use crate::activity::{InputTimes, REFRESH_WINDOW, RefreshResult};
 use crate::data_services::{SessionClient, SessionError, SessionStatus};
 use std::future::Future;
 use std::sync::Arc;
@@ -35,86 +35,6 @@ fn alarms(hibernates_at: Instant) -> (Option<Instant>, Option<Instant>) {
     (Some(before(WARN_LEAD)), Some(before(CLOSE_LEAD)))
 }
 
-#[derive(Debug)]
-enum RefreshResult {
-    Ok,
-    SessionGone,
-    Failed,
-}
-
-/// What the timer tracks about user input to decide when to report it to Renku: when input
-/// happened and whether Renku knows about it, never the input itself.
-#[derive(Default)]
-struct InputTimes {
-    /// When we last received user input through the SSH connection.
-    last_input: Option<Instant>,
-    /// Whether `last_input` is newer than anything Renku knows about. Cleared when the
-    /// proxy reports it, or when Renku already has a later interaction from somewhere else
-    /// (another connection, the Renku UI).
-    has_unreported_input: bool,
-    /// When the proxy last sent a report to Renku, whether it succeeded or not.
-    last_report_sent_at: Option<Instant>,
-}
-
-impl InputTimes {
-    /// Whether input arriving at `now` should be reported right away: only if no report was
-    /// sent in the last `REFRESH_WINDOW`. Otherwise it waits for the next tick or alarm.
-    fn should_refresh_now(&self, now: Instant) -> bool {
-        self.last_report_sent_at
-            .is_none_or(|sent_at| now - sent_at >= REFRESH_WINDOW)
-    }
-}
-
-/// Tells Renku that the user interacted with the session at `input_at`.
-async fn refresh_session<C: SessionClient>(
-    client: &Arc<C>,
-    session: &str,
-    input_at: Instant,
-) -> RefreshResult {
-    match client.touch_session(session, input_at).await {
-        Ok(()) => {
-            log::debug!("Touched the session for {session}");
-            RefreshResult::Ok
-        }
-        Err(SessionError::SessionGone) => {
-            log::info!("Session {session} is gone; stopping the timer");
-            RefreshResult::SessionGone
-        }
-        Err(SessionError::Failed(err)) => {
-            log::warn!("Could not touch the session for {session}: {err:#}");
-            RefreshResult::Failed
-        }
-    }
-}
-
-/// Reports the last input if Renku does not know about it yet. Returns None when nothing was
-/// sent: there was no unreported input, or Renku's own last interaction
-/// (`renku_last_interaction`) is at least as recent. In that case nothing is sent because data-services stores whatever it
-/// gets, and an older time would move the session's deadline backwards. Pass None for
-/// `renku_last_interaction` when it is not known; the input is then always reported.
-async fn maybe_refresh_session<C: SessionClient>(
-    client: &Arc<C>,
-    session: &str,
-    input_times: &mut InputTimes,
-    renku_last_interaction: Option<Instant>,
-) -> Option<RefreshResult> {
-    if !input_times.has_unreported_input {
-        return None;
-    }
-    let now = Instant::now();
-    let input_at = input_times.last_input?;
-    if renku_last_interaction.is_some_and(|renku_at| renku_at >= input_at) {
-        input_times.has_unreported_input = false;
-        return None;
-    }
-    input_times.last_report_sent_at = Some(now);
-    let result = refresh_session(client, session, input_at).await;
-    if let RefreshResult::Ok = result {
-        input_times.has_unreported_input = false;
-    }
-    Some(result)
-}
-
 /// The status of the session coming from the API.
 #[derive(Debug)]
 enum Status {
@@ -129,7 +49,7 @@ enum Status {
     },
 }
 
-async fn check_api<C: SessionClient>(client: &Arc<C>, session: &str) -> Status {
+async fn check_api<C: SessionClient>(client: &C, session: &str) -> Status {
     match client.session_status(session).await {
         Ok(SessionStatus {
             is_active: false, ..
@@ -199,7 +119,7 @@ async fn timer_loop<C: SessionClient, A: SessionAlerts>(
                 None => std::future::pending().await, // never fires
             }
         };
-        // Macro to keep avoiding the repetition of this code after every session refresh with the API.
+        // Macro to avoid the repetition of this code after every session refresh with the API.
         // Used to reset the alarms or cancel the timer if the session is gone.
         macro_rules! handle_refresh_result {
             ($result:expr) => {
@@ -219,20 +139,17 @@ async fn timer_loop<C: SessionClient, A: SessionAlerts>(
             () = notify.notified() => {
                 // user activity occurred: refresh the session with the API
                 let now = Instant::now();
-                input_times.last_input = Some(now);
-                input_times.has_unreported_input = true;
-                if input_times.should_refresh_now(now) {
-                    handle_refresh_result!(maybe_refresh_session(&client, &session, &mut input_times, None).await);
-                }
+                input_times.new_input(now);
+                handle_refresh_result!(input_times.debounced_maybe_report_to_api(&*client, &session, None).await);
             },
             _ = tick.tick() => {
                 // periodic sync with the data services API
-                let (hibernates_at, last_interaction) = match check_api(&client, &session).await {
+                let (hibernates_at, last_interaction) = match check_api(&*client, &session).await {
                     Status::SessionGone => return,
                     Status::Unknown => continue, // deadline unknown: keep the alarms
                     Status::Running { hibernates_at, last_interaction } => (hibernates_at, last_interaction),
                 };
-                handle_refresh_result!(maybe_refresh_session(&client, &session, &mut input_times, last_interaction).await);
+                handle_refresh_result!(input_times.maybe_report_to_api(&*client, &session, last_interaction).await);
                 match hibernates_at {
                     Some(hibernates_at) => {
                         log::info!(
@@ -248,7 +165,7 @@ async fn timer_loop<C: SessionClient, A: SessionAlerts>(
                 }
             },
             () = close_alarm => {
-                let (hibernates_at, last_interaction) = match check_api(&client, &session).await {
+                let (hibernates_at, last_interaction) = match check_api(&*client, &session).await {
                     Status::SessionGone => return,
                     Status::Unknown => {
                         // Just re-trigger the alarm and hope that in the next retry the API call succeeds.
@@ -257,7 +174,7 @@ async fn timer_loop<C: SessionClient, A: SessionAlerts>(
                     }
                     Status::Running { hibernates_at, last_interaction } => (hibernates_at, last_interaction),
                 };
-                handle_refresh_result!(maybe_refresh_session(&client, &session, &mut input_times, last_interaction).await);
+                handle_refresh_result!(input_times.maybe_report_to_api(&*client, &session, last_interaction).await);
                 let Some(hibernates_at) = hibernates_at else {
                     warn_at = None;
                     close_at = None;
@@ -276,7 +193,7 @@ async fn timer_loop<C: SessionClient, A: SessionAlerts>(
                 return;
             },
             () = warn_alarm => {
-                let (hibernates_at, last_interaction) = match check_api(&client, &session).await {
+                let (hibernates_at, last_interaction) = match check_api(&*client, &session).await {
                     Status::SessionGone => return,
                     Status::Unknown => {
                         // Just re-trigger the alarm and hope that in the next retry the API call succeeds.
@@ -285,7 +202,7 @@ async fn timer_loop<C: SessionClient, A: SessionAlerts>(
                     }
                     Status::Running { hibernates_at, last_interaction } => (hibernates_at, last_interaction),
                 };
-                handle_refresh_result!(maybe_refresh_session(&client, &session, &mut input_times, last_interaction).await);
+                handle_refresh_result!(input_times.maybe_report_to_api(&*client, &session, last_interaction).await);
                 let Some(hibernates_at) = hibernates_at else {
                     warn_at = None;
                     close_at = None;
