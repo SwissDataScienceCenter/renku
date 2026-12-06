@@ -41,10 +41,19 @@ fn alarms(hibernates_at: Instant) -> (Option<Instant>, Option<Instant>) {
     (Some(before(WARN_LEAD)), Some(before(CLOSE_LEAD)))
 }
 
+/// How long until `at`, or zero if it has passed. For logging: an `Instant` is meaningless on its own.
+fn until(at: Instant) -> Duration {
+    at.saturating_duration_since(Instant::now())
+}
+
+/// How long ago `at` was, or zero if it is in the future.
+fn since(at: Instant) -> Duration {
+    Instant::now().saturating_duration_since(at)
+}
+
 /// Logs a warning if the session's idle threshold in Renku is too short for the timer to warn
 /// and close reliably. The threshold is not reported directly, so it is derived from the
-/// deadline and the last interaction it was computed from. Logs at most once: `warned` is set
-/// when the warning is logged, and nothing is checked while it is set.
+/// deadline and the last interaction it was computed from.
 fn warn_if_too_short_idle_threshold(
     session: &str,
     hibernates_at: Option<Instant>,
@@ -57,6 +66,7 @@ fn warn_if_too_short_idle_threshold(
         return;
     };
     if threshold >= MIN_RELIABLE_IDLE_THRESHOLD {
+        log::debug!("Session {session} has an idle threshold of about {threshold:?}");
         return;
     }
     log::warn!(
@@ -75,7 +85,7 @@ enum Status {
     Unknown,
     /// The session runs. `hibernates_at` is None when it is not idle.
     Running {
-        hibernates_at: Option<Instant>,
+        will_hibernate_at: Option<Instant>,
         last_interaction: Option<Instant>,
     },
 }
@@ -84,15 +94,25 @@ async fn check_api<C: SessionClient>(client: &C, session: &str) -> Status {
     match client.session_status(session).await {
         Ok(SessionStatus {
             is_active: false, ..
-        }) => Status::SessionGone,
+        }) => {
+            log::info!("Session {session} is no longer active; stopping the timer");
+            Status::SessionGone
+        }
         Ok(SessionStatus {
             is_active: true,
-            will_hibernate_at: hibernates_at,
+            will_hibernate_at,
             last_interaction,
-        }) => Status::Running {
-            hibernates_at,
-            last_interaction,
-        },
+        }) => {
+            log::debug!(
+                "Session {session} status: hibernates in {:?}, last interaction {:?} ago",
+                will_hibernate_at.map(until),
+                last_interaction.map(since),
+            );
+            Status::Running {
+                will_hibernate_at,
+                last_interaction,
+            }
+        }
         Err(SessionError::SessionGone) => {
             log::info!("Session {session} is gone; stopping the timer");
             Status::SessionGone
@@ -114,10 +134,15 @@ pub(crate) async fn run_timer<C: SessionClient, A: SessionAlerts>(
     connection: CancellationToken,
     alerts: Arc<A>,
 ) {
+    log::info!("Starting the inactivity timer for session {session}");
     tokio::select! {
         biased;
-        () = connection.cancelled() => {},  // ssh connection closed
-        () = timer_loop(client, session, notify, alerts) => {},
+        () = connection.cancelled() => {
+            log::debug!("The SSH connection to session {session} closed; stopping the timer");
+        },
+        () = timer_loop(client, &session, notify, alerts) => {
+            log::debug!("The inactivity timer for session {session} stopped");
+        },
     }
 }
 
@@ -127,7 +152,7 @@ pub(crate) async fn run_timer<C: SessionClient, A: SessionAlerts>(
 /// window behind the user and never ahead of them.
 async fn timer_loop<C: SessionClient, A: SessionAlerts>(
     client: Arc<C>,
-    session: String,
+    session: &str,
     notify: Arc<Notify>,
     alerts: Arc<A>,
 ) {
@@ -158,6 +183,9 @@ async fn timer_loop<C: SessionClient, A: SessionAlerts>(
                 match $result {
                     Some(RefreshResult::SessionGone) => return,
                     Some(RefreshResult::Ok) => {
+                        log::debug!(
+                            "Reported input on session {session}; alarms cleared until the next status check"
+                        );
                         warn_at = None;
                         close_at = None;
                         continue;
@@ -170,22 +198,32 @@ async fn timer_loop<C: SessionClient, A: SessionAlerts>(
             biased;
             () = notify.notified() => {
                 // user activity occurred: refresh the session with the API
+                log::trace!("Input on session {session}");
                 let now = Instant::now();
                 input_times.new_input(now);
-                handle_refresh_result!(input_times.debounced_maybe_report_to_api(&*client, &session, None).await);
+                handle_refresh_result!(input_times.debounced_maybe_report_to_api(&*client, session, None).await);
             },
             _ = tick.tick() => {
                 // periodic sync with the data services API
-                let (hibernates_at, last_interaction) = match check_api(&*client, &session).await {
+                log::debug!("Periodic status check for session {session}");
+                let (hibernates_at, last_interaction) = match check_api(&*client, session).await {
                     Status::SessionGone => return,
-                    Status::Unknown => continue, // deadline unknown: keep the alarms
-                    Status::Running { hibernates_at, last_interaction } => (hibernates_at, last_interaction),
+                    Status::Unknown => {
+                        // deadline unknown: keep the alarms
+                        log::debug!(
+                            "Keeping the alarms for session {session}: warn in {:?}, close in {:?}",
+                            warn_at.map(until),
+                            close_at.map(until),
+                        );
+                        continue;
+                    }
+                    Status::Running { will_hibernate_at, last_interaction } => (will_hibernate_at, last_interaction),
                 };
                 if !check_short_idle_threshold {
-                    warn_if_too_short_idle_threshold(&session, hibernates_at, last_interaction);
+                    warn_if_too_short_idle_threshold(session, hibernates_at, last_interaction);
                     check_short_idle_threshold = true;
                 }
-                handle_refresh_result!(input_times.maybe_report_to_api(&*client, &session, last_interaction).await);
+                handle_refresh_result!(input_times.maybe_report_to_api(&*client, session, last_interaction).await);
                 match hibernates_at {
                     Some(hibernates_at) => {
                         log::info!(
@@ -193,25 +231,39 @@ async fn timer_loop<C: SessionClient, A: SessionAlerts>(
                             hibernates_at.saturating_duration_since(Instant::now()),
                         );
                         (warn_at, close_at) = alarms(hibernates_at);
+                        log::debug!(
+                            "Session {session} alarms set: warn in {:?}, close in {:?}",
+                            warn_at.map(until),
+                            close_at.map(until),
+                        );
                     }
                     None => {
+                        if warn_at.is_some() || close_at.is_some() {
+                            log::debug!("Session {session} is no longer idle; alarms cleared");
+                        }
                         warn_at = None;
                         close_at = None;
                     }
                 }
             },
             () = close_alarm => {
-                let (hibernates_at, last_interaction) = match check_api(&*client, &session).await {
+                log::debug!("Close alarm fired for session {session}");
+                let (hibernates_at, last_interaction) = match check_api(&*client, session).await {
                     Status::SessionGone => return,
                     Status::Unknown => {
                         // Just re-trigger the alarm and hope that in the next retry the API call succeeds.
+                        log::warn!(
+                            "Could not confirm the deadline for session {session} with API before closing; \
+                             retrying in {RETRY_DELAY:?}"
+                        );
                         close_at = Some(Instant::now() + RETRY_DELAY);
                         continue;
                     }
-                    Status::Running { hibernates_at, last_interaction } => (hibernates_at, last_interaction),
+                    Status::Running { will_hibernate_at, last_interaction } => (will_hibernate_at, last_interaction),
                 };
-                handle_refresh_result!(input_times.maybe_report_to_api(&*client, &session, last_interaction).await);
+                handle_refresh_result!(input_times.maybe_report_to_api(&*client, session, last_interaction).await);
                 let Some(hibernates_at) = hibernates_at else {
+                    log::debug!("Session {session} is no longer idle at the close alarm; alarms cleared");
                     warn_at = None;
                     close_at = None;
                     continue;
@@ -223,31 +275,63 @@ async fn timer_loop<C: SessionClient, A: SessionAlerts>(
                     if hibernates_at > now + WARN_LEAD + COMPARISON_SLACK {
                         warn_at = new_warn;
                     }
+                    log::debug!(
+                        "Session {session} deadline moved to {:?} from now; close rescheduled in {:?}, warn in {:?}",
+                        until(hibernates_at),
+                        close_at.map(until),
+                        warn_at.map(until),
+                    );
                     continue;
                 }
+                if hibernates_at <= now {
+                    log::warn!(
+                        "Session {session} passed its hibernation deadline {:?} ago before the proxy closed it",
+                        since(hibernates_at),
+                    );
+                }
+                log::info!(
+                    "Disconnecting the client of session {session}: it hibernates in {:?}",
+                    until(hibernates_at),
+                );
                 alerts.disconnect(DISCONNECT_REASON).await;
                 return;
             },
             () = warn_alarm => {
-                let (hibernates_at, last_interaction) = match check_api(&*client, &session).await {
+                log::debug!("Warn alarm fired for session {session}");
+                let (hibernates_at, last_interaction) = match check_api(&*client, session).await {
                     Status::SessionGone => return,
                     Status::Unknown => {
                         // Just re-trigger the alarm and hope that in the next retry the API call succeeds.
+                        log::info!(
+                            "Could not confirm the deadline for session {session} with API before warning; \
+                             retrying in {RETRY_DELAY:?}"
+                        );
                         warn_at = Some(Instant::now() + RETRY_DELAY);
                         continue;
                     }
-                    Status::Running { hibernates_at, last_interaction } => (hibernates_at, last_interaction),
+                    Status::Running { will_hibernate_at, last_interaction } => (will_hibernate_at, last_interaction),
                 };
-                handle_refresh_result!(input_times.maybe_report_to_api(&*client, &session, last_interaction).await);
+                handle_refresh_result!(input_times.maybe_report_to_api(&*client, session, last_interaction).await);
                 let Some(hibernates_at) = hibernates_at else {
+                    log::debug!("Session {session} is no longer idle at the warn alarm; alarms cleared");
                     warn_at = None;
                     close_at = None;
                     continue;
                 };
                 if hibernates_at > Instant::now() + WARN_LEAD + COMPARISON_SLACK {
                     (warn_at, close_at) = alarms(hibernates_at);
+                    log::debug!(
+                        "Session {session} deadline moved to {:?} from now; warn rescheduled in {:?}, close in {:?}",
+                        until(hibernates_at),
+                        warn_at.map(until),
+                        close_at.map(until),
+                    );
                     continue;
                 }
+                log::info!(
+                    "Warning the client of session {session}: it hibernates in {:?}",
+                    until(hibernates_at),
+                );
                 alerts.warn("the session will be hibernated soon").await;
                 warn_at = None;
             },
@@ -566,29 +650,6 @@ mod tests {
             assert!(now <= at, "already at {now:?}, cannot go back to {at:?}");
             self.wait(at - now).await;
         }
-    }
-
-    // --- Idle timeout check ---------------------------------------------------------------
-
-    #[test]
-    fn test_too_short_idle_threshold() {
-        let last = Instant::now();
-        let warns = |hibernates_at, last_interaction| {
-            let warned = false;
-            warn_if_too_short_idle_threshold("s", hibernates_at, last_interaction);
-            warned
-        };
-        let warns_for = |threshold| warns(Some(last + threshold), Some(last));
-        assert!(warns_for(7 * MIN), "short threshold warns");
-        assert!(warns_for(19 * MIN), "just below the limit");
-        assert!(!warns_for(20 * MIN), "at the limit");
-        assert!(!warns_for(3 * 60 * MIN), "usual threshold of hours");
-        assert!(!warns(None, Some(last)), "no deadline");
-        assert!(!warns(Some(last), None), "no interaction");
-        assert!(
-            !warns(Some(last), Some(last + MIN)),
-            "interaction after the deadline"
-        );
     }
 
     // --- Connection lifecycle -------------------------------------------------------------

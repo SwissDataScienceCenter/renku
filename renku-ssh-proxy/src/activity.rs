@@ -68,14 +68,23 @@ impl InputTimes {
         renku_last_interaction: Option<Instant>,
     ) -> Option<RefreshResult> {
         if !self.has_unreported_input {
+            log::trace!("No unreported input on session {session}");
             return None;
         }
         let input_at = self.last_input?;
         if renku_last_interaction.is_some_and(|renku_at| renku_at >= input_at) {
+            log::debug!(
+                "Renku already has a later interaction for session {session}; not reporting input from {:?} ago",
+                Instant::now().saturating_duration_since(input_at),
+            );
             self.has_unreported_input = false;
             return None;
         }
         let now = Instant::now();
+        log::debug!(
+            "Reporting input from {:?} ago on session {session}",
+            now.saturating_duration_since(input_at),
+        );
         self.last_report_sent_at = Some(now);
         let result = InputTimes::report_to_api(client, session, input_at).await;
         if let RefreshResult::Ok = result {
@@ -97,6 +106,9 @@ impl InputTimes {
             .last_report_sent_at
             .is_none_or(|sent_at| now - sent_at >= REFRESH_WINDOW)
         {
+            log::trace!(
+                "Not reporting input on session {session}: last report was under {REFRESH_WINDOW:?} ago"
+            );
             return None;
         }
         self.maybe_report_to_api(client, session, renku_last_interaction)
