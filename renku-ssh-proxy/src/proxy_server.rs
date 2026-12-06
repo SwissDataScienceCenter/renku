@@ -143,6 +143,9 @@ pub struct ProxyHandler {
     connection: CancellationToken,
     timer_started: Arc<AtomicBool>,
     shell_channels: Arc<Mutex<Vec<ChannelId>>>,
+    /// Whether the client got as far as SSH authentication. Kubelet TCP probes connect and close
+    /// without ever doing so; this keeps them out of the debug logs.
+    auth_attempted: bool,
 }
 
 impl ProxyHandler {
@@ -157,6 +160,7 @@ impl ProxyHandler {
             connection: CancellationToken::new(),
             timer_started: Arc::new(AtomicBool::new(false)),
             shell_channels: Arc::new(Mutex::new(Vec::new())),
+            auth_attempted: false,
         }
     }
 
@@ -285,6 +289,7 @@ impl server::Handler for ProxyHandler {
         user: &str,
         key: server::VerifiedPublicKey<'_>,
     ) -> Result<server::Auth> {
+        self.auth_attempted = true;
         let public_key = key.public_key;
         if self.target.is_none() || user.trim().is_empty() {
             log::warn!("No target host set!");
@@ -625,15 +630,26 @@ impl server::Server for ProxyHandler {
         client.connection = CancellationToken::new();
         client.timer_started = Arc::new(AtomicBool::new(false));
         client.shell_channels = Arc::new(Mutex::new(Vec::new()));
+        client.auth_attempted = false;
         client
     }
     fn handle_session_error(&mut self, error: <Self::Handler as russh::server::Handler>::Error) {
         let cause = error.downcast_ref::<russh::Error>();
         match cause {
-            Some(russh::Error::Disconnect) => log::debug!("Client disconnected: {error:#?}"),
-            Some(russh::Error::IO(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
-                log::debug!(
-                    "Connection closed without a disconnect message (probe or dropped client): {error:#?}"
+            // Kubelet TCP probes close with an RST (ConnectionReset), older ones with a FIN
+            // (UnexpectedEof), and some end up as a Disconnect. A client whose network drops looks
+            // the same; none is an error. Trace, so probes stay out of the debug logs: the handler's
+            // Drop still logs at debug for connections that got as far as authentication.
+            Some(russh::Error::Disconnect) => log::trace!("Client disconnected"),
+            Some(russh::Error::IO(err))
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                log::trace!(
+                    "Connection closed without a disconnect message (probe or dropped client): {:?}",
+                    err.kind()
                 );
             }
             _ => log::error!("Session error: {error:#?}"),
@@ -643,7 +659,12 @@ impl server::Server for ProxyHandler {
 
 impl Drop for ProxyHandler {
     fn drop(&mut self) {
-        log::debug!("Closing client. Clear all channels");
+        if self.auth_attempted {
+            let host = self.target.as_ref().map_or("<none>", |t| t.host.as_str());
+            log::debug!("Closing the connection to session {host}. Clear all channels");
+        } else {
+            log::trace!("Closing a connection that never authenticated (likely a health probe)");
+        }
         self.connection.cancel();
         self.channels.clear();
     }
