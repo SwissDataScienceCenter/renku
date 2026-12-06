@@ -12,6 +12,12 @@ const CLOSE_LEAD: Duration = Duration::from_secs(5);
 const COMPARISON_SLACK: Duration = Duration::from_secs(5);
 const RETRY_DELAY: Duration = Duration::from_secs(30);
 const WARN_LEAD: Duration = Duration::from_mins(10);
+/// The shortest idle threshold the timer handles reliably. After a successful report the alarms
+/// are cleared and the next deadline read is up to one window away, while the reported input
+/// can itself be up to one window old. Below this the warning can come late, and below roughly
+/// `REFRESH_WINDOW * 2` the session may hibernate before the proxy warns or closes.
+const MIN_RELIABLE_IDLE_THRESHOLD: Duration =
+    WARN_LEAD.saturating_add(REFRESH_WINDOW.saturating_mul(2));
 
 pub(crate) trait SessionAlerts: Send + Sync {
     fn warn(&self, text: &str) -> impl Future<Output = ()> + Send;
@@ -33,6 +39,31 @@ pub(crate) fn spawn_timer<C: SessionClient + 'static, A: SessionAlerts + 'static
 fn alarms(hibernates_at: Instant) -> (Option<Instant>, Option<Instant>) {
     let before = |lead| hibernates_at.checked_sub(lead).unwrap_or_else(Instant::now);
     (Some(before(WARN_LEAD)), Some(before(CLOSE_LEAD)))
+}
+
+/// Logs a warning if the session's idle threshold in Renku is too short for the timer to warn
+/// and close reliably. The threshold is not reported directly, so it is derived from the
+/// deadline and the last interaction it was computed from. Logs at most once: `warned` is set
+/// when the warning is logged, and nothing is checked while it is set.
+fn warn_if_too_short_idle_threshold(
+    session: &str,
+    hibernates_at: Option<Instant>,
+    last_interaction: Option<Instant>,
+) {
+    let (Some(hibernates_at), Some(last_interaction)) = (hibernates_at, last_interaction) else {
+        return;
+    };
+    let Some(threshold) = hibernates_at.checked_duration_since(last_interaction) else {
+        return;
+    };
+    if threshold >= MIN_RELIABLE_IDLE_THRESHOLD {
+        return;
+    }
+    log::warn!(
+        "Session {session} has an idle threshold of about {threshold:?}, below \
+         {MIN_RELIABLE_IDLE_THRESHOLD:?}: the inactivity warning may come late or not at all, \
+         and the session may hibernate before the proxy closes it"
+    );
 }
 
 /// The status of the session coming from the API.
@@ -106,6 +137,7 @@ async fn timer_loop<C: SessionClient, A: SessionAlerts>(
     let mut warn_at: Option<Instant> = None;
     let mut close_at: Option<Instant> = None;
     let mut input_times = InputTimes::default();
+    let mut check_short_idle_threshold = false;
     loop {
         let warn_alarm = async {
             match warn_at {
@@ -149,6 +181,10 @@ async fn timer_loop<C: SessionClient, A: SessionAlerts>(
                     Status::Unknown => continue, // deadline unknown: keep the alarms
                     Status::Running { hibernates_at, last_interaction } => (hibernates_at, last_interaction),
                 };
+                if !check_short_idle_threshold {
+                    warn_if_too_short_idle_threshold(&session, hibernates_at, last_interaction);
+                    check_short_idle_threshold = true;
+                }
                 handle_refresh_result!(input_times.maybe_report_to_api(&*client, &session, last_interaction).await);
                 match hibernates_at {
                     Some(hibernates_at) => {
@@ -530,6 +566,29 @@ mod tests {
             assert!(now <= at, "already at {now:?}, cannot go back to {at:?}");
             self.wait(at - now).await;
         }
+    }
+
+    // --- Idle timeout check ---------------------------------------------------------------
+
+    #[test]
+    fn test_too_short_idle_threshold() {
+        let last = Instant::now();
+        let warns = |hibernates_at, last_interaction| {
+            let warned = false;
+            warn_if_too_short_idle_threshold("s", hibernates_at, last_interaction);
+            warned
+        };
+        let warns_for = |threshold| warns(Some(last + threshold), Some(last));
+        assert!(warns_for(7 * MIN), "short threshold warns");
+        assert!(warns_for(19 * MIN), "just below the limit");
+        assert!(!warns_for(20 * MIN), "at the limit");
+        assert!(!warns_for(3 * 60 * MIN), "usual threshold of hours");
+        assert!(!warns(None, Some(last)), "no deadline");
+        assert!(!warns(Some(last), None), "no interaction");
+        assert!(
+            !warns(Some(last), Some(last + MIN)),
+            "interaction after the deadline"
+        );
     }
 
     // --- Connection lifecycle -------------------------------------------------------------
