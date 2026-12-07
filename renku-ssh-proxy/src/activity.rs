@@ -171,20 +171,25 @@ const VSCODE_HEARTBEAT_MAX_CHUNK: usize = 256;
 /// VS Code's background traffic is not presence. Over Remote-SSH it sends a keepalive on every
 /// server connection every 5 s, which would keep a session alive forever. True when `data` is
 /// made only of whole exec-server messages with tiny bodies; anything else counts as input.
-pub(crate) fn is_vscode_heartbeat(mut data: &[u8]) -> bool {
-    if data.is_empty() || data.len() > VSCODE_HEARTBEAT_MAX_CHUNK {
-        return false;
-    }
+pub(crate) fn is_vscode_heartbeat(data: &[u8]) -> bool {
+    data.len() <= VSCODE_HEARTBEAT_MAX_CHUNK
+        && vscode_body_lens(data)
+            .is_some_and(|lens| lens.iter().all(|len| *len <= VSCODE_CONTROL_MAX_BODY))
+}
+
+/// The body length of each VS Code `servermsg` that makes up `data`, or None when `data` is
+/// empty or not made only of whole such messages.
+pub(crate) fn vscode_body_lens(mut data: &[u8]) -> Option<Vec<usize>> {
+    let mut lens = Vec::new();
     while !data.is_empty() {
         // Reading from `&mut &[u8]` advances `data` past the decoded message.
-        match ExecServerMsg::deserialize(&mut rmp_serde::Deserializer::new(&mut data)) {
-            Ok(msg)
-                if msg.method == "servermsg"
-                    && msg.params.body.len() <= VSCODE_CONTROL_MAX_BODY => {}
-            _ => return false,
+        let msg = ExecServerMsg::deserialize(&mut rmp_serde::Deserializer::new(&mut data)).ok()?;
+        if msg.method != "servermsg" {
+            return None;
         }
+        lens.push(msg.params.body.len());
     }
-    true
+    (!lens.is_empty()).then_some(lens)
 }
 
 #[cfg(test)]

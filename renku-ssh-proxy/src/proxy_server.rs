@@ -352,6 +352,13 @@ impl server::Handler for ProxyHandler {
         let reply =
             crate::activity::is_terminal_reply(data) || crate::activity::is_vscode_heartbeat(data);
         if !reply {
+            // No content: the size, and the VS Code message body sizes, show what kept a
+            // session active. `log` only decodes when trace is enabled.
+            log::trace!(
+                "Input on channel {channel}: {} bytes, VS Code body sizes {:?}",
+                data.len(),
+                crate::activity::vscode_body_lens(data),
+            );
             self.touch();
         }
         // The log below will trigger for every key press and if left is really chatty.
