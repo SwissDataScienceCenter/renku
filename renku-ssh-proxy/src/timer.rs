@@ -330,7 +330,7 @@ async fn timer_loop<C: SessionClient, A: SessionAlerts>(
                     "Warning the client of session {session}: it hibernates in {:?}",
                     until(hibernates_at),
                 );
-                alerts.warn(&warning_line(Instant::now() - hibernates_at)).await;
+                alerts.warn(&warning_line(until(hibernates_at))).await;
                 warn_at = None;
             },
         }
@@ -1111,6 +1111,8 @@ mod tests {
 
         timer.wait(SEC).await;
         assert_eq!(timer.warns(), vec![10 * MIN], "the warning fires at T-10");
+        let text = timer.alerts.warns.lock().unwrap()[0].1.clone();
+        assert!(text.contains("paused in 10 minutes"), "{text}");
 
         timer.wait_until(20 * MIN - CLOSE_LEAD - SEC).await;
         // Accepted: every tick in the final stretch repeats the warning.

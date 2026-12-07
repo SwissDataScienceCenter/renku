@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use std::time::Duration;
@@ -93,30 +92,46 @@ pub enum SshMsg {
 
 struct ClientAlerts {
     handle: server::Handle,
-    channels: Arc<Mutex<Vec<ChannelId>>>,
+    upstream: Arc<client::Handle<TargetHandler>>,
+}
+
+impl ClientAlerts {
+    /// Runs `command` in the session and waits for it to finish.
+    async fn exec(&self, command: String) -> Result<Option<u32>> {
+        let mut channel = self.upstream.channel_open_session().await?;
+        channel.exec(true, command).await?;
+        let mut status = None;
+        while let Some(msg) = channel.wait().await {
+            if let ChannelMsg::ExitStatus { exit_status } = msg {
+                status = Some(exit_status);
+            }
+        }
+        Ok(status)
+    }
+}
+
+/// Like `wall`: writes `text` to every pty in the session. VS Code terminals are ptys inside the
+/// session that never cross the proxy, and ssh shells get one from the session's sshd. Each write
+/// is backgrounded so a terminal that does not read cannot block the others. Terminals a tmux
+/// client draws on are skipped: the pane inside already gets the text.
+/// shortcut: only sees tmux on its default socket, add `screen` etc. if users hit doubles.
+fn pty_warning_command(text: &str) -> String {
+    let quoted = format!("'{}'", text.replace('\'', r"'\''"));
+    format!(
+        "skip=\" $(tmux list-clients -F '#{{client_tty}}' 2>/dev/null | tr '\\n' ' ')\"; \
+         for t in /dev/pts/[0-9]*; do case \"$skip\" in *\" $t \"*) continue;; esac; \
+         [ -w \"$t\" ] && printf '%s' {quoted} > \"$t\" & done 2>/dev/null"
+    )
 }
 
 impl crate::timer::SessionAlerts for ClientAlerts {
     async fn warn(&self, text: &str) {
-        let ids = self
-            .channels
-            .lock()
-            .expect("shell channels mutex poisoned")
-            .clone();
-        let count = ids.len();
-        for id in ids {
-            // A channel that closed between the snapshot and the write is not worth failing over.
-            // Stderr, not stdout: on a shell started without a pty (`ssh -T`), stdout would feed
-            // the remote command's stdin and run the text.
-            if let Err(err) = self
-                .handle
-                .extended_data(id, 1, format!("\r\n{text}\r\n"))
-                .await
-            {
-                log::warn!("Could not write the idle warning to {id}: {err:?}");
-            }
+        let command = pty_warning_command(text);
+        match tokio::time::timeout(std::time::Duration::from_secs(10), self.exec(command)).await {
+            Ok(Ok(status)) => log::debug!("Idle warning written to the session ptys: {status:?}"),
+            Ok(Err(err)) => log::warn!("Could not write the idle warning: {err:#}"),
+            Err(_) => log::warn!("Writing the idle warning timed out"),
         }
-        log::debug!("Idle warning handed to {count} shell channel(s)");
     }
 
     async fn disconnect(&self, reason: &str) {
@@ -142,7 +157,6 @@ pub struct ProxyHandler {
     // Used to shut down the background activity tracking when the SSH connection is closed.
     connection: CancellationToken,
     timer_started: Arc<AtomicBool>,
-    shell_channels: Arc<Mutex<Vec<ChannelId>>>,
     /// Whether the client got as far as SSH authentication. Kubelet TCP probes connect and close
     /// without ever doing so; this keeps them out of the debug logs.
     auth_attempted: bool,
@@ -159,7 +173,6 @@ impl ProxyHandler {
             activity_notify: Arc::new(Notify::new()),
             connection: CancellationToken::new(),
             timer_started: Arc::new(AtomicBool::new(false)),
-            shell_channels: Arc::new(Mutex::new(Vec::new())),
             auth_attempted: false,
         }
     }
@@ -172,27 +185,6 @@ impl ProxyHandler {
     pub fn with_auth_key(mut self, key: Arc<PrivateKey>) -> Self {
         self.auth_key = Some(key);
         self
-    }
-
-    fn shell_channels(&self) -> Arc<Mutex<Vec<ChannelId>>> {
-        self.shell_channels.clone()
-    }
-
-    fn remember_shell(&self, channel: ChannelId) {
-        let mut channels = self
-            .shell_channels
-            .lock()
-            .expect("shell channels mutex poisoned");
-        if !channels.contains(&channel) {
-            channels.push(channel);
-        }
-    }
-
-    fn forget_shell(&self, channel: ChannelId) {
-        self.shell_channels
-            .lock()
-            .expect("shell channels mutex poisoned")
-            .retain(|id| *id != channel);
     }
 
     fn set_target_host<T: AsRef<str>>(&mut self, host: T) {
@@ -254,21 +246,30 @@ impl ProxyHandler {
 
     /// A tunnel-only connection (`ssh -N -L`) never opens a session channel, so a timer started
     /// from `channel_open_session` would miss keepalive, warning and close.
-    fn start_timer(&mut self, session: &mut server::Session) {
-        if self.timer_started.swap(true, Ordering::Relaxed) {
+    async fn start_timer(&mut self, session: &mut server::Session) {
+        if self.timer_started.load(Ordering::Relaxed) {
             return;
         }
-        let Some(target) = &self.target else {
+        let Some(host) = self.target.as_ref().map(|t| t.host.clone()) else {
             return;
         };
+        // The warning is written from inside the session, so the timer needs the upstream link.
+        let upstream = match self.connect_target().await {
+            Ok(upstream) => upstream,
+            Err(err) => {
+                log::warn!("Not starting the idle timer for {host}: {err:#}");
+                return;
+            }
+        };
+        self.timer_started.store(true, Ordering::Relaxed);
         crate::timer::spawn_timer(
             self.client.clone(),
-            target.host.clone(),
+            host,
             self.activity_notify.clone(),
             self.connection.clone(),
             Arc::new(ClientAlerts {
                 handle: session.handle(),
-                channels: self.shell_channels(),
+                upstream,
             }),
         );
     }
@@ -323,7 +324,7 @@ impl server::Handler for ProxyHandler {
         reply: server::ChannelOpenHandle,
         session: &mut server::Session,
     ) -> Result<()> {
-        self.start_timer(session);
+        self.start_timer(session).await;
         log::debug!("Entering channel_open_session");
         let client_id = channel.id();
         let upstream = self.connect_target().await?;
@@ -373,7 +374,6 @@ impl server::Handler for ProxyHandler {
     ) -> Result<(), Self::Error> {
         self.touch();
         log::debug!("Requesting shell...");
-        self.remember_shell(channel);
         let _ = self.forward(&channel, SshMsg::Shell).await;
         session.channel_success(channel)?;
         Ok(())
@@ -385,7 +385,6 @@ impl server::Handler for ProxyHandler {
         _session: &mut server::Session,
     ) -> Result<()> {
         log::debug!("Sending eof...");
-        self.forget_shell(channel);
         self.forward(&channel, SshMsg::Eof).await
     }
 
@@ -396,7 +395,6 @@ impl server::Handler for ProxyHandler {
     ) -> Result<()> {
         log::debug!("Remove channel {} on channel_close...", channel);
         self.channels.remove(&channel);
-        self.forget_shell(channel);
         Ok(())
     }
 
@@ -435,7 +433,6 @@ impl server::Handler for ProxyHandler {
     ) -> Result<()> {
         self.touch();
         log::debug!("Sending pty request...");
-        self.remember_shell(channel);
         self.forward(
             &channel,
             SshMsg::Pty {
@@ -497,7 +494,7 @@ impl server::Handler for ProxyHandler {
         reply: server::ChannelOpenHandle,
         session: &mut server::Session,
     ) -> Result<()> {
-        self.start_timer(session);
+        self.start_timer(session).await;
         if ProxyHandler::is_allowed_forward_target(host_to_connect) {
             let client_id = channel.id();
             log::debug!(
@@ -638,7 +635,6 @@ impl server::Server for ProxyHandler {
         client.activity_notify = Arc::new(Notify::new());
         client.connection = CancellationToken::new();
         client.timer_started = Arc::new(AtomicBool::new(false));
-        client.shell_channels = Arc::new(Mutex::new(Vec::new()));
         client.auth_attempted = false;
         client
     }
@@ -800,4 +796,41 @@ async fn test_drop_marks_the_connection_dead() {
     let connection = handler.connection.clone();
     drop(handler);
     assert!(connection.is_cancelled());
+}
+
+#[test]
+fn test_pty_warning_command_skips_tmux_clients_and_quotes() {
+    let dir = std::env::temp_dir().join(format!("pty-warning-{}", std::process::id()));
+    let pts = dir.join("pts");
+    std::fs::create_dir_all(&pts).unwrap();
+    for name in ["0", "1", "ptmx"] {
+        std::fs::write(pts.join(name), "").unwrap();
+    }
+    let pts = pts.to_str().unwrap();
+    // a fake tmux whose only client draws on pts/0
+    let tmux = dir.join("tmux");
+    std::fs::write(&tmux, format!("#!/bin/sh\necho {pts}/0\n")).unwrap();
+    std::process::Command::new("chmod")
+        .arg("+x")
+        .arg(&tmux)
+        .status()
+        .unwrap();
+
+    let text = "it's \"$(touch pwned)\"\r\n";
+    let command = pty_warning_command(text).replace("/dev/pts", pts);
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    let status = std::process::Command::new("sh")
+        .args(["-c", &format!("{command}; wait")])
+        .current_dir(&dir)
+        .env("PATH", path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let read = |name: &str| std::fs::read_to_string(format!("{pts}/{name}")).unwrap();
+    assert_eq!(read("0"), "", "the tmux client terminal is skipped");
+    assert_eq!(read("1"), text, "the pane gets the text verbatim");
+    assert_eq!(read("ptmx"), "");
+    assert!(!dir.join("pwned").exists(), "the text is not run");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
