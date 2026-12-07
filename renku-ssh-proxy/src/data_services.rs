@@ -43,12 +43,8 @@ pub type SessionResult<T> = std::result::Result<T, SessionError>;
 /// Written with explicit `impl Future + Send` because `async fn` bounds cannot
 /// prove `Send` for `tokio::spawn`.
 pub(crate) trait SessionClient: Send + Sync {
-    /// Tells Renku the user interacted with the session at `input_at`.
-    fn touch_session(
-        &self,
-        session: &str,
-        input_at: Instant,
-    ) -> impl Future<Output = SessionResult<()>> + Send;
+    /// Tells Renku the user interacted with the session just now.
+    fn touch_session(&self, session: &str) -> impl Future<Output = SessionResult<()>> + Send;
     fn session_status(
         &self,
         session: &str,
@@ -129,23 +125,6 @@ fn elapsed_since(
     })
 }
 
-/// Interactions more recent than this are reported as "now": Renku keeps whole seconds only.
-const REPORT_AS_NOW: Duration = Duration::from_secs(1);
-
-/// The `lastInteraction` value for an interaction `ago` before now.
-fn last_interaction_value(ago: Duration) -> String {
-    if ago < REPORT_AS_NOW {
-        return "now".to_string();
-    }
-    let at = jiff::SignedDuration::try_from(ago)
-        .ok()
-        .and_then(|ago| jiff::Timestamp::now().checked_sub(ago).ok());
-    match at {
-        Some(at) => at.to_string(),
-        None => "now".to_string(),
-    }
-}
-
 #[derive(serde::Serialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 struct SessionAuthorizeRequest {
@@ -217,19 +196,11 @@ impl Client {
         Ok(success)
     }
 
-    /// Calls the data services API to set the session's lastInteraction to `input_at`.
-    pub async fn touch_session(&self, session: &str, input_at: Instant) -> SessionResult<()> {
-        // `Instant` has no wall-clock meaning: convert via how long ago it was.
-        let value = last_interaction_value(input_at.elapsed());
-        let mut resp = self.patch_last_interaction(session, &value).await?;
-        // data-services rejects a timestamp in its future with a 422. That only happens when
-        // this proxy's clock runs ahead and the interaction was moments ago, so "now" is close.
-        if resp.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY && value != "now" {
-            log::warn!(
-                "data-services rejected lastInteraction {value} for {session}; sending \"now\""
-            );
-            resp = self.patch_last_interaction(session, "now").await?;
-        }
+    /// Calls the data services API to set the session's lastInteraction to `now`.
+    /// The ssh proxy does not have permission to patch with the exact timestamp
+    /// because it may push the activity back in time and cause the session to be hibernated sooner.
+    pub async fn touch_session(&self, session: &str) -> SessionResult<()> {
+        let resp = self.patch_last_interaction(session, "now").await?;
         if resp.status().is_success() {
             Ok(())
         } else {
@@ -321,12 +292,8 @@ impl Client {
     reason = "`async fn` in a trait cannot state the `Send` bound `tokio::spawn` needs"
 )]
 impl SessionClient for Client {
-    fn touch_session(
-        &self,
-        session: &str,
-        input_at: Instant,
-    ) -> impl Future<Output = SessionResult<()>> + Send {
-        async move { Client::touch_session(self, session, input_at).await }
+    fn touch_session(&self, session: &str) -> impl Future<Output = SessionResult<()>> + Send {
+        async move { Client::touch_session(self, session).await }
     }
 
     fn session_status(
@@ -430,63 +397,7 @@ mod tests {
             .mount(&ds)
             .await;
 
-        assert!(
-            client_for(&kc, &ds)
-                .touch_session("s1", Instant::now())
-                .await
-                .is_ok()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_touch_patches_an_older_interaction_with_its_timestamp() {
-        let kc = token_server(1, 200).await;
-        let ds = MockServer::start().await;
-        Mock::given(method("PATCH"))
-            .and(path(SESSION_PATH))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(1)
-            .mount(&ds)
-            .await;
-
-        let before = jiff::Timestamp::now();
-        client_for(&kc, &ds)
-            .touch_session("s1", Instant::now() - Duration::from_secs(90))
-            .await
-            .unwrap();
-        let after = jiff::Timestamp::now();
-
-        let requests = ds.received_requests().await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
-        let sent: jiff::Timestamp = body["lastInteraction"].as_str().unwrap().parse().unwrap();
-        let ago = jiff::SignedDuration::from_secs(90);
-        assert!(before - ago <= sent && sent <= after - ago, "sent {sent}");
-    }
-
-    #[tokio::test]
-    async fn test_touch_falls_back_to_now_when_the_timestamp_is_rejected() {
-        let kc = token_server(1, 200).await;
-        let ds = MockServer::start().await;
-        Mock::given(method("PATCH"))
-            .and(path(SESSION_PATH))
-            .and(body_string(r#"{"lastInteraction":"now"}"#))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(1)
-            .mount(&ds)
-            .await;
-        Mock::given(method("PATCH"))
-            .and(path(SESSION_PATH))
-            .respond_with(ResponseTemplate::new(422))
-            .expect(1)
-            .mount(&ds)
-            .await;
-
-        assert!(
-            client_for(&kc, &ds)
-                .touch_session("s1", Instant::now() - Duration::from_secs(5))
-                .await
-                .is_ok()
-        );
+        assert!(client_for(&kc, &ds).touch_session("s1").await.is_ok());
     }
 
     #[test]
@@ -607,12 +518,7 @@ mod tests {
             .mount(&ds)
             .await;
 
-        assert!(
-            client_for(&kc, &ds)
-                .touch_session("s1", Instant::now())
-                .await
-                .is_ok()
-        );
+        assert!(client_for(&kc, &ds).touch_session("s1").await.is_ok());
     }
 
     #[tokio::test]
@@ -627,9 +533,7 @@ mod tests {
             .await;
 
         assert!(matches!(
-            client_for(&kc, &ds)
-                .touch_session("s1", Instant::now())
-                .await,
+            client_for(&kc, &ds).touch_session("s1").await,
             Err(SessionError::Failed(_))
         ));
     }
@@ -646,9 +550,7 @@ mod tests {
             .await;
 
         assert!(matches!(
-            client_for(&kc, &ds)
-                .touch_session("s1", Instant::now())
-                .await,
+            client_for(&kc, &ds).touch_session("s1").await,
             Err(SessionError::Failed(_))
         ));
     }
@@ -659,9 +561,7 @@ mod tests {
         let ds = MockServer::start().await;
 
         assert!(matches!(
-            client_for(&kc, &ds)
-                .touch_session("s1", Instant::now())
-                .await,
+            client_for(&kc, &ds).touch_session("s1").await,
             Err(SessionError::Failed(_))
         ));
         assert!(ds.received_requests().await.unwrap().is_empty());

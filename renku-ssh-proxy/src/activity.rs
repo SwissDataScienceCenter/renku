@@ -1,9 +1,14 @@
+use serde::Deserialize;
 use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::data_services::{SessionClient, SessionError};
 
 pub(crate) const REFRESH_WINDOW: Duration = Duration::from_secs(5 * 60);
+
+/// Renku only accepts "now" from the proxy, so a late report overstates how recent the input
+/// was. Input this old is dropped instead, e.g. after a long API outage.
+const MAX_UNREPORTED_INPUT_AGE: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug)]
 pub(crate) enum RefreshResult {
@@ -34,12 +39,8 @@ impl InputTimes {
     }
 
     ///Sends the last interaction to the Renku API via the client.
-    async fn report_to_api<C: SessionClient>(
-        client: &C,
-        session: &str,
-        input_at: Instant,
-    ) -> RefreshResult {
-        match client.touch_session(session, input_at).await {
+    async fn report_to_api<C: SessionClient>(client: &C, session: &str) -> RefreshResult {
+        match client.touch_session(session).await {
             Ok(()) => {
                 log::debug!("Touched the session for {session}");
                 RefreshResult::Ok
@@ -55,12 +56,12 @@ impl InputTimes {
         }
     }
 
-    /// Reports the last input if Renku does not know about it yet.
-    /// Returns None when nothing was sent: there was no unreported input,
-    /// or Renku's own last interaction (`renku_last_interaction`) is at least as recent.
-    /// In that case nothing is sent because data-services stores whatever it
-    /// gets, and an older time would move the session's deadline backwards.
-    /// Pass None for `renku_last_interaction` when it is not known; the input is then always reported.
+    /// Reports the last input, as "now", if Renku does not know about it yet.
+    /// Returns None when nothing was sent: there was no unreported input, the input is older
+    /// than `MAX_UNREPORTED_INPUT_AGE`, or Renku's own last interaction (`renku_last_interaction`)
+    /// is at least as recent. In the last case reporting "now" would only extend the session for
+    /// input Renku has already accounted for.
+    /// Pass None for `renku_last_interaction` when it is not known.
     pub async fn maybe_report_to_api<C: SessionClient>(
         &mut self,
         client: &C,
@@ -72,6 +73,14 @@ impl InputTimes {
             return None;
         }
         let input_at = self.last_input?;
+        let age = Instant::now().saturating_duration_since(input_at);
+        if age > MAX_UNREPORTED_INPUT_AGE {
+            log::info!(
+                "Dropping input from {age:?} ago on session {session}: older than {MAX_UNREPORTED_INPUT_AGE:?}"
+            );
+            self.has_unreported_input = false;
+            return None;
+        }
         if renku_last_interaction.is_some_and(|renku_at| renku_at >= input_at) {
             log::debug!(
                 "Renku already has a later interaction for session {session}; not reporting input from {:?} ago",
@@ -86,7 +95,7 @@ impl InputTimes {
             now.saturating_duration_since(input_at),
         );
         self.last_report_sent_at = Some(now);
-        let result = InputTimes::report_to_api(client, session, input_at).await;
+        let result = InputTimes::report_to_api(client, session).await;
         if let RefreshResult::Ok = result {
             self.has_unreported_input = false;
         }
@@ -135,6 +144,54 @@ pub(crate) fn is_terminal_reply(data: &[u8]) -> bool {
     }
 }
 
+/// VS Code Remote-SSH talks to its server through the `code` CLI's exec server, which wraps each
+/// message as msgpack `{"method": "servermsg", "params": {"i": <connection>, "body": <bytes>}}`.
+#[derive(Deserialize)]
+struct ExecServerMsg {
+    method: String,
+    params: ServerMsgParams,
+}
+
+#[derive(Deserialize)]
+struct ServerMsgParams {
+    body: Vec<u8>,
+}
+
+/// The `body` is a per-connection deflate stream: keepalives and acks compress to 8-12 bytes,
+/// a single terminal keystroke to 18 (measured with VS Code 2026-12).
+/// shortcut: a size cut-off, not a decode; if real input ever compresses this small, decode the
+/// stream per connection instead.
+const VSCODE_CONTROL_MAX_BODY: usize = 15;
+
+/// One heartbeat message is about 50 bytes. A bigger chunk carries real traffic, so it is
+/// counted as input without decoding it; this also covers several heartbeats sent at once.
+/// This is used to not decode every large message that comes in.
+const VSCODE_HEARTBEAT_MAX_CHUNK: usize = 256;
+
+/// VS Code's background traffic is not presence. Over Remote-SSH it sends a keepalive on every
+/// server connection every 5 s, which would keep a session alive forever. True when `data` is
+/// made only of whole exec-server messages with tiny bodies; anything else counts as input.
+pub(crate) fn is_vscode_heartbeat(data: &[u8]) -> bool {
+    data.len() <= VSCODE_HEARTBEAT_MAX_CHUNK
+        && vscode_body_lens(data)
+            .is_some_and(|lens| lens.iter().all(|len| *len <= VSCODE_CONTROL_MAX_BODY))
+}
+
+/// The body length of each VS Code `servermsg` that makes up `data`, or None when `data` is
+/// empty or not made only of whole such messages.
+pub(crate) fn vscode_body_lens(mut data: &[u8]) -> Option<Vec<usize>> {
+    let mut lens = Vec::new();
+    while !data.is_empty() {
+        // Reading from `&mut &[u8]` advances `data` past the decoded message.
+        let msg = ExecServerMsg::deserialize(&mut rmp_serde::Deserializer::new(&mut data)).ok()?;
+        if msg.method != "servermsg" {
+            return None;
+        }
+        lens.push(msg.params.body.len());
+    }
+    (!lens.is_empty()).then_some(lens)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,6 +211,54 @@ mod tests {
             "OSC colour answer"
         );
         assert!(is_terminal_reply(b"\x1b[24;80R"), "cursor position report");
+    }
+
+    fn servermsg(i: u8, body: &[u8]) -> Vec<u8> {
+        let mut msg = b"\x82\xa6method\xa9servermsg\xa6params\x82\xa1i".to_vec();
+        msg.push(i);
+        msg.extend_from_slice(b"\xa4body\xc4");
+        msg.push(u8::try_from(body.len()).unwrap());
+        msg.extend_from_slice(body);
+        msg
+    }
+
+    #[test]
+    fn test_vscode_keepalives_are_not_input() {
+        let keepalive = servermsg(2, b"B\xe1\x00\x00\x00\x00\xff\xff");
+        assert!(is_vscode_heartbeat(&keepalive), "keepalive (captured)");
+        let ack = servermsg(3, b"\x82\xb9\x1c\xb4G\x9e\x01\x00\x00\x00\xff\xff");
+        assert!(is_vscode_heartbeat(&ack), "ack (captured)");
+        assert!(
+            is_vscode_heartbeat(&[keepalive.clone(), ack].concat()),
+            "two heartbeats in one chunk"
+        );
+        let mut late_connection = servermsg(0, b"B\xe1\x00\x00\x00\x00\xff\xff");
+        let i_at = late_connection.iter().position(|b| *b == b'i').unwrap() + 1;
+        late_connection.splice(i_at..=i_at, *b"\xcc\xc8");
+        assert!(
+            is_vscode_heartbeat(&late_connection),
+            "connection number above 127 (msgpack uint8)"
+        );
+    }
+
+    #[test]
+    fn test_vscode_input_stays_input() {
+        let keystroke = servermsg(2, b"\x02i\xf1e``\x8e\x85k9MH\x0b\x00\x00\x00\xff\xff");
+        assert!(
+            !is_vscode_heartbeat(&keystroke),
+            "terminal keystroke (captured)"
+        );
+        let keepalive = servermsg(2, b"B\xe1\x00\x00\x00\x00\xff\xff");
+        assert!(
+            !is_vscode_heartbeat(&[keepalive.clone(), keystroke].concat()),
+            "keystroke behind a keepalive"
+        );
+        assert!(
+            !is_vscode_heartbeat(&keepalive[..keepalive.len() - 1]),
+            "message split across chunks"
+        );
+        assert!(!is_vscode_heartbeat(b""), "empty");
+        assert!(!is_vscode_heartbeat(b"ls -la\r"), "typed text");
     }
 
     #[test]
