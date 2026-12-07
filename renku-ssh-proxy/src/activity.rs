@@ -1,3 +1,4 @@
+use serde::Deserialize;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -137,7 +138,16 @@ pub(crate) fn is_terminal_reply(data: &[u8]) -> bool {
 
 /// VS Code Remote-SSH talks to its server through the `code` CLI's exec server, which wraps each
 /// message as msgpack `{"method": "servermsg", "params": {"i": <connection>, "body": <bytes>}}`.
-const VSCODE_SERVERMSG_PREFIX: &[u8] = b"\x82\xa6method\xa9servermsg\xa6params\x82\xa1i";
+#[derive(Deserialize)]
+struct ExecServerMsg {
+    method: String,
+    params: ServerMsgParams,
+}
+
+#[derive(Deserialize)]
+struct ServerMsgParams {
+    body: Vec<u8>,
+}
 
 /// The `body` is a per-connection deflate stream: keepalives and acks compress to 8-12 bytes,
 /// a single terminal keystroke to 18 (measured with VS Code 2026-12).
@@ -145,36 +155,26 @@ const VSCODE_SERVERMSG_PREFIX: &[u8] = b"\x82\xa6method\xa9servermsg\xa6params\x
 /// stream per connection instead.
 const VSCODE_CONTROL_MAX_BODY: usize = 15;
 
+/// One heartbeat message is about 50 bytes. A bigger chunk carries real traffic, so it is
+/// counted as input without decoding it; this also covers several heartbeats sent at once.
+/// This is used to not decode every large message that comes in.
+const VSCODE_HEARTBEAT_MAX_CHUNK: usize = 256;
+
 /// VS Code's background traffic is not presence. Over Remote-SSH it sends a keepalive on every
 /// server connection every 5 s, which would keep a session alive forever. True when `data` is
 /// made only of whole exec-server messages with tiny bodies; anything else counts as input.
 pub(crate) fn is_vscode_heartbeat(mut data: &[u8]) -> bool {
-    if data.is_empty() {
+    if data.is_empty() || data.len() > VSCODE_HEARTBEAT_MAX_CHUNK {
         return false;
     }
     while !data.is_empty() {
-        let Some(rest) = data.strip_prefix(VSCODE_SERVERMSG_PREFIX) else {
-            return false;
-        };
-        // `i` is a msgpack uint: positive fixint, uint8 or uint16.
-        let rest = match rest {
-            //0x00 indicates fixint so we drop the first byte only
-            [0x00..=0x7f, rest @ ..] => rest, //fixint
-            //0xcc inidcates it is uint8, so we skip the next byte
-            [0xcc, _, rest @ ..] => rest,
-            //0xcd indicates uint16, so we skip the next 2 bytes
-            [0xcd, _, _, rest @ ..] => rest,
+        // Reading from `&mut &[u8]` advances `data` past the decoded message.
+        match ExecServerMsg::deserialize(&mut rmp_serde::Deserializer::new(&mut data)) {
+            Ok(msg)
+                if msg.method == "servermsg"
+                    && msg.params.body.len() <= VSCODE_CONTROL_MAX_BODY => {}
             _ => return false,
-        };
-        // `body` as msgpack bin8; anything bigger is not a heartbeat.
-        let Some([0xc4, len, rest @ ..]) = rest.strip_prefix(b"\xa4body") else {
-            return false;
-        };
-        let len = usize::from(*len);
-        if len > VSCODE_CONTROL_MAX_BODY || rest.len() < len {
-            return false;
         }
-        data = &rest[len..];
     }
     true
 }
@@ -201,7 +201,7 @@ mod tests {
     }
 
     fn servermsg(i: u8, body: &[u8]) -> Vec<u8> {
-        let mut msg = VSCODE_SERVERMSG_PREFIX.to_vec();
+        let mut msg = b"\x82\xa6method\xa9servermsg\xa6params\x82\xa1i".to_vec();
         msg.push(i);
         msg.extend_from_slice(b"\xa4body\xc4");
         msg.push(u8::try_from(body.len()).unwrap());
@@ -218,6 +218,13 @@ mod tests {
         assert!(
             is_vscode_heartbeat(&[keepalive.clone(), ack].concat()),
             "two heartbeats in one chunk"
+        );
+        let mut late_connection = servermsg(0, b"B\xe1\x00\x00\x00\x00\xff\xff");
+        let i_at = late_connection.iter().position(|b| *b == b'i').unwrap() + 1;
+        late_connection.splice(i_at..=i_at, *b"\xcc\xc8");
+        assert!(
+            is_vscode_heartbeat(&late_connection),
+            "connection number above 127 (msgpack uint8)"
         );
     }
 
