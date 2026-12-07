@@ -183,24 +183,12 @@ async fn timer_loop<C: SessionClient, A: SessionAlerts>(
                 match $result {
                     Some(RefreshResult::SessionGone) => return,
                     Some(RefreshResult::Ok) => {
-                        log::debug!(
-                            "Reported input on session {session}; alarms cleared until the next status check"
-                        );
                         warn_at = None;
                         close_at = None;
                         continue;
                     }
-                    Some(RefreshResult::Failed) => {
-                        log::debug!(
-                            "Failed to refresh the session {session} with the Renku API."
-                        );
-                    }
-                    None => {
-                        log::debug!(
-                            "Session activity for {session} has been reported already \
-                            or the API contains newer interactions."
-                        );
-                    }
+                    Some(RefreshResult::Failed) => {}
+                    None => {}
                 }
             };
         }
