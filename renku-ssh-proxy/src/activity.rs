@@ -135,6 +135,50 @@ pub(crate) fn is_terminal_reply(data: &[u8]) -> bool {
     }
 }
 
+/// VS Code Remote-SSH talks to its server through the `code` CLI's exec server, which wraps each
+/// message as msgpack `{"method": "servermsg", "params": {"i": <connection>, "body": <bytes>}}`.
+const VSCODE_SERVERMSG_PREFIX: &[u8] = b"\x82\xa6method\xa9servermsg\xa6params\x82\xa1i";
+
+/// The `body` is a per-connection deflate stream: keepalives and acks compress to 8-12 bytes,
+/// a single terminal keystroke to 18 (measured with VS Code 2026-12).
+/// shortcut: a size cut-off, not a decode; if real input ever compresses this small, decode the
+/// stream per connection instead.
+const VSCODE_CONTROL_MAX_BODY: usize = 15;
+
+/// VS Code's background traffic is not presence. Over Remote-SSH it sends a keepalive on every
+/// server connection every 5 s, which would keep a session alive forever. True when `data` is
+/// made only of whole exec-server messages with tiny bodies; anything else counts as input.
+pub(crate) fn is_vscode_heartbeat(mut data: &[u8]) -> bool {
+    if data.is_empty() {
+        return false;
+    }
+    while !data.is_empty() {
+        let Some(rest) = data.strip_prefix(VSCODE_SERVERMSG_PREFIX) else {
+            return false;
+        };
+        // `i` is a msgpack uint: positive fixint, uint8 or uint16.
+        let rest = match rest {
+            //0x00 indicates fixint so we drop the first byte only
+            [0x00..=0x7f, rest @ ..] => rest, //fixint
+            //0xcc inidcates it is uint8, so we skip the next byte
+            [0xcc, _, rest @ ..] => rest,
+            //0xcd indicates uint16, so we skip the next 2 bytes
+            [0xcd, _, _, rest @ ..] => rest,
+            _ => return false,
+        };
+        // `body` as msgpack bin8; anything bigger is not a heartbeat.
+        let Some([0xc4, len, rest @ ..]) = rest.strip_prefix(b"\xa4body") else {
+            return false;
+        };
+        let len = usize::from(*len);
+        if len > VSCODE_CONTROL_MAX_BODY || rest.len() < len {
+            return false;
+        }
+        data = &rest[len..];
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,6 +198,47 @@ mod tests {
             "OSC colour answer"
         );
         assert!(is_terminal_reply(b"\x1b[24;80R"), "cursor position report");
+    }
+
+    fn servermsg(i: u8, body: &[u8]) -> Vec<u8> {
+        let mut msg = VSCODE_SERVERMSG_PREFIX.to_vec();
+        msg.push(i);
+        msg.extend_from_slice(b"\xa4body\xc4");
+        msg.push(u8::try_from(body.len()).unwrap());
+        msg.extend_from_slice(body);
+        msg
+    }
+
+    #[test]
+    fn test_vscode_keepalives_are_not_input() {
+        let keepalive = servermsg(2, b"B\xe1\x00\x00\x00\x00\xff\xff");
+        assert!(is_vscode_heartbeat(&keepalive), "keepalive (captured)");
+        let ack = servermsg(3, b"\x82\xb9\x1c\xb4G\x9e\x01\x00\x00\x00\xff\xff");
+        assert!(is_vscode_heartbeat(&ack), "ack (captured)");
+        assert!(
+            is_vscode_heartbeat(&[keepalive.clone(), ack].concat()),
+            "two heartbeats in one chunk"
+        );
+    }
+
+    #[test]
+    fn test_vscode_input_stays_input() {
+        let keystroke = servermsg(2, b"\x02i\xf1e``\x8e\x85k9MH\x0b\x00\x00\x00\xff\xff");
+        assert!(
+            !is_vscode_heartbeat(&keystroke),
+            "terminal keystroke (captured)"
+        );
+        let keepalive = servermsg(2, b"B\xe1\x00\x00\x00\x00\xff\xff");
+        assert!(
+            !is_vscode_heartbeat(&[keepalive.clone(), keystroke].concat()),
+            "keystroke behind a keepalive"
+        );
+        assert!(
+            !is_vscode_heartbeat(&keepalive[..keepalive.len() - 1]),
+            "message split across chunks"
+        );
+        assert!(!is_vscode_heartbeat(b""), "empty");
+        assert!(!is_vscode_heartbeat(b"ls -la\r"), "typed text");
     }
 
     #[test]

@@ -377,7 +377,8 @@ impl server::Handler for ProxyHandler {
         {
             log_tunnel_chunk(channel, *port, data);
         }
-        let reply = crate::activity::is_terminal_reply(data);
+        let reply =
+            crate::activity::is_terminal_reply(data) || crate::activity::is_vscode_heartbeat(data);
         if !reply {
             self.touch();
         }
@@ -583,35 +584,23 @@ impl server::Handler for ProxyHandler {
     }
 }
 
-/// Size of a VS Code `PersistentProtocol` message header: type (u8), id (u32), ack (u32) and
-/// body length (u32), all big-endian.
-const VSCODE_HEADER_LEN: usize = 13;
+/// How many leading bytes of a tunnel chunk to log. Enough to show the envelope of a VS Code
+/// exec-server message (msgpack-RPC method name and params) and the start of what it wraps.
+const TUNNEL_LOG_HEAD_LEN: usize = 96;
 
 /// Logs the shape of a client→session chunk on a port-forward channel, to learn what idle tools
-/// (e.g. VS Code keepalives and acks) send compared to real input. Only the first header's bytes
-/// are logged, never the payload.
+/// (e.g. VS Code keepalives and acks) send compared to real input. Logs only the first
+/// `TUNNEL_LOG_HEAD_LEN` bytes, as escaped ASCII so msgpack strings are readable. Larger chunks
+/// can carry user content (file edits, terminal input) in those bytes: keep this for debugging.
 fn log_tunnel_chunk(channel: ChannelId, port: u32, data: &[u8]) {
     if !log::log_enabled!(log::Level::Debug) {
         return;
     }
-    let head = &data[..data.len().min(VSCODE_HEADER_LEN)];
-    let hex: String = head.iter().map(|b| format!("{b:02x}")).collect();
-    // How the first 13 bytes read as a VS Code header; meaningless for other protocols.
-    let parsed = match head {
-        [kind, _, _, _, _, _, _, _, _, l0, l1, l2, l3] => format!(
-            "type={kind} body_len={} frames_if_headers_only={}",
-            u32::from_be_bytes([*l0, *l1, *l2, *l3]),
-            if data.len().is_multiple_of(VSCODE_HEADER_LEN) {
-                (data.len() / VSCODE_HEADER_LEN).to_string()
-            } else {
-                "-".to_string()
-            },
-        ),
-        _ => "short".to_string(),
-    };
+    let head = &data[..data.len().min(TUNNEL_LOG_HEAD_LEN)];
     log::debug!(
-        "Tunnel input: channel={channel} port={port} len={} head={hex} {parsed}",
-        data.len()
+        "Tunnel input: channel={channel} port={port} len={} head={}",
+        data.len(),
+        head.escape_ascii()
     );
 }
 

@@ -190,7 +190,17 @@ async fn timer_loop<C: SessionClient, A: SessionAlerts>(
                         close_at = None;
                         continue;
                     }
-                    Some(RefreshResult::Failed) | None => {}
+                    Some(RefreshResult::Failed) => {
+                        log::debug!(
+                            "Failed to refresh the session {session} with the Renku API."
+                        );
+                    }
+                    None => {
+                        log::debug!(
+                            "Session activity for {session} has been reported already \
+                            or the API contains newer interactions."
+                        );
+                    }
                 }
             };
         }
