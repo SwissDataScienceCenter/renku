@@ -1,8 +1,3 @@
----
-title: Connect to a Renku session with SSH
-description: Open a terminal or your local IDE inside a running Renku session over SSH.
----
-
 # Connect to a Renku session with SSH
 
 If you would rather work in a Renku session from your own terminal or your
