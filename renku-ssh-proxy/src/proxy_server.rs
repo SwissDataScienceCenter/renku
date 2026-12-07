@@ -131,11 +131,26 @@ impl crate::timer::SessionAlerts for ClientAlerts {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ChannelKind {
+    /// A session channel: shell, exec or subsystem.
+    Session,
+    /// A port forward (direct-tcpip) to `port` on the session host.
+    Tunnel { port: u32 },
+}
+
+/// An open client channel and where its messages go.
+#[derive(Clone)]
+struct OpenChannel {
+    kind: ChannelKind,
+    tx: mpsc::Sender<SshMsg>,
+}
+
 #[derive(Clone)]
 pub struct ProxyHandler {
     pub target: Option<Target>,
     upstream: Option<Arc<client::Handle<TargetHandler>>>,
-    channels: HashMap<ChannelId, mpsc::Sender<SshMsg>>,
+    channels: HashMap<ChannelId, OpenChannel>,
     client: Arc<Client>,
     auth_key: Option<Arc<PrivateKey>>,
     activity_notify: Arc<Notify>,
@@ -237,8 +252,8 @@ impl ProxyHandler {
     }
 
     async fn forward(&self, channel: &ChannelId, msg: SshMsg) -> Result<()> {
-        if let Some(tx) = self.channels.get(channel) {
-            let result = tx.send(msg).await;
+        if let Some(open) = self.channels.get(channel) {
+            let result = open.tx.send(msg).await;
             if let Err(err) = result {
                 log::error!("Error forwarding ssh message: {:?}", err);
             }
@@ -329,7 +344,13 @@ impl server::Handler for ProxyHandler {
         let upstream = self.connect_target().await?;
         let up_channel = upstream.channel_open_session().await?;
         let (tx, rx) = mpsc::channel::<SshMsg>(64);
-        self.channels.insert(client_id, tx);
+        self.channels.insert(
+            client_id,
+            OpenChannel {
+                kind: ChannelKind::Session,
+                tx,
+            },
+        );
         log::debug!(
             "Connected. Open ssh session to target host: {:?} on channel {}",
             self.target,
@@ -349,6 +370,13 @@ impl server::Handler for ProxyHandler {
         data: &[u8],
         _session: &mut server::Session,
     ) -> Result<()> {
+        if let Some(OpenChannel {
+            kind: ChannelKind::Tunnel { port },
+            ..
+        }) = self.channels.get(&channel)
+        {
+            log_tunnel_chunk(channel, *port, data);
+        }
         let reply = crate::activity::is_terminal_reply(data);
         if !reply {
             self.touch();
@@ -510,7 +538,15 @@ impl server::Handler for ProxyHandler {
             match up_channel_r {
                 Ok(up_channel) => {
                     let (tx, rx) = mpsc::channel::<SshMsg>(64);
-                    self.channels.insert(client_id, tx);
+                    self.channels.insert(
+                        client_id,
+                        OpenChannel {
+                            kind: ChannelKind::Tunnel {
+                                port: port_to_connect,
+                            },
+                            tx,
+                        },
+                    );
 
                     let serve_handle = session.handle();
                     tokio::spawn(proxy_channel(up_channel, rx, serve_handle, client_id));
@@ -545,6 +581,38 @@ impl server::Handler for ProxyHandler {
         }
         Ok(())
     }
+}
+
+/// Size of a VS Code `PersistentProtocol` message header: type (u8), id (u32), ack (u32) and
+/// body length (u32), all big-endian.
+const VSCODE_HEADER_LEN: usize = 13;
+
+/// Logs the shape of a client→session chunk on a port-forward channel, to learn what idle tools
+/// (e.g. VS Code keepalives and acks) send compared to real input. Only the first header's bytes
+/// are logged, never the payload.
+fn log_tunnel_chunk(channel: ChannelId, port: u32, data: &[u8]) {
+    if !log::log_enabled!(log::Level::Debug) {
+        return;
+    }
+    let head = &data[..data.len().min(VSCODE_HEADER_LEN)];
+    let hex: String = head.iter().map(|b| format!("{b:02x}")).collect();
+    // How the first 13 bytes read as a VS Code header; meaningless for other protocols.
+    let parsed = match head {
+        [kind, _, _, _, _, _, _, _, _, l0, l1, l2, l3] => format!(
+            "type={kind} body_len={} frames_if_headers_only={}",
+            u32::from_be_bytes([*l0, *l1, *l2, *l3]),
+            if data.len().is_multiple_of(VSCODE_HEADER_LEN) {
+                (data.len() / VSCODE_HEADER_LEN).to_string()
+            } else {
+                "-".to_string()
+            },
+        ),
+        _ => "short".to_string(),
+    };
+    log::debug!(
+        "Tunnel input: channel={channel} port={port} len={} head={hex} {parsed}",
+        data.len()
+    );
 }
 
 /// Forwards ssh messages received from the channel to the client handler.
