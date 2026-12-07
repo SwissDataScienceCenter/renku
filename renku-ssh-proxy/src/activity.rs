@@ -6,6 +6,10 @@ use crate::data_services::{SessionClient, SessionError};
 
 pub(crate) const REFRESH_WINDOW: Duration = Duration::from_secs(5 * 60);
 
+/// Renku only accepts "now" from the proxy, so a late report overstates how recent the input
+/// was. Input this old is dropped instead, e.g. after a long API outage.
+const MAX_UNREPORTED_INPUT_AGE: Duration = Duration::from_secs(15 * 60);
+
 #[derive(Debug)]
 pub(crate) enum RefreshResult {
     Ok,
@@ -35,12 +39,8 @@ impl InputTimes {
     }
 
     ///Sends the last interaction to the Renku API via the client.
-    async fn report_to_api<C: SessionClient>(
-        client: &C,
-        session: &str,
-        input_at: Instant,
-    ) -> RefreshResult {
-        match client.touch_session(session, input_at).await {
+    async fn report_to_api<C: SessionClient>(client: &C, session: &str) -> RefreshResult {
+        match client.touch_session(session).await {
             Ok(()) => {
                 log::debug!("Touched the session for {session}");
                 RefreshResult::Ok
@@ -56,12 +56,12 @@ impl InputTimes {
         }
     }
 
-    /// Reports the last input if Renku does not know about it yet.
-    /// Returns None when nothing was sent: there was no unreported input,
-    /// or Renku's own last interaction (`renku_last_interaction`) is at least as recent.
-    /// In that case nothing is sent because data-services stores whatever it
-    /// gets, and an older time would move the session's deadline backwards.
-    /// Pass None for `renku_last_interaction` when it is not known; the input is then always reported.
+    /// Reports the last input, as "now", if Renku does not know about it yet.
+    /// Returns None when nothing was sent: there was no unreported input, the input is older
+    /// than `MAX_UNREPORTED_INPUT_AGE`, or Renku's own last interaction (`renku_last_interaction`)
+    /// is at least as recent. In the last case reporting "now" would only extend the session for
+    /// input Renku has already accounted for.
+    /// Pass None for `renku_last_interaction` when it is not known.
     pub async fn maybe_report_to_api<C: SessionClient>(
         &mut self,
         client: &C,
@@ -73,6 +73,14 @@ impl InputTimes {
             return None;
         }
         let input_at = self.last_input?;
+        let age = Instant::now().saturating_duration_since(input_at);
+        if age > MAX_UNREPORTED_INPUT_AGE {
+            log::info!(
+                "Dropping input from {age:?} ago on session {session}: older than {MAX_UNREPORTED_INPUT_AGE:?}"
+            );
+            self.has_unreported_input = false;
+            return None;
+        }
         if renku_last_interaction.is_some_and(|renku_at| renku_at >= input_at) {
             log::debug!(
                 "Renku already has a later interaction for session {session}; not reporting input from {:?} ago",
@@ -87,7 +95,7 @@ impl InputTimes {
             now.saturating_duration_since(input_at),
         );
         self.last_report_sent_at = Some(now);
-        let result = InputTimes::report_to_api(client, session, input_at).await;
+        let result = InputTimes::report_to_api(client, session).await;
         if let RefreshResult::Ok = result {
             self.has_unreported_input = false;
         }

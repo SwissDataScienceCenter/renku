@@ -146,10 +146,10 @@ pub(crate) async fn run_timer<C: SessionClient, A: SessionAlerts>(
     }
 }
 
-/// Renku decides idleness from the last interaction it is told about. Keystrokes are reported
-/// on the leading edge (the first one after a quiet window, as "now") and on the trailing edge
-/// (at every tick or alarm, the last one with its real time), so Renku's copy is at most one
-/// window behind the user and never ahead of them.
+/// Renku decides idleness from the last interaction it is told about, and the proxy can only
+/// report "now". Keystrokes are reported on the leading edge (the first one after a quiet window)
+/// and on the trailing edge (at every tick or alarm, if there was input since the last report),
+/// so Renku's copy is at most one window ahead of the user and never behind them.
 async fn timer_loop<C: SessionClient, A: SessionAlerts>(
     client: Arc<C>,
     session: &str,
@@ -393,8 +393,8 @@ mod tests {
     /// otherwise with a deadline 20 minutes out.
     #[derive(Default)]
     struct FakeClient {
-        /// When each touch was sent, and the interaction time it reported.
-        touches: Mutex<Vec<(Instant, Instant)>>,
+        /// When each touch was sent.
+        touches: Mutex<Vec<Instant>>,
         /// When each read started.
         reads: Mutex<Vec<Instant>>,
         touch_script: Mutex<VecDeque<Scripted>>,
@@ -453,20 +453,16 @@ mod tests {
         reason = "`async fn` in a trait cannot state the `Send` bound `tokio::spawn` needs"
     )]
     impl SessionClient for FakeClient {
-        fn touch_session(
-            &self,
-            _session: &str,
-            input_at: Instant,
-        ) -> impl Future<Output = SessionResult<()>> + Send {
+        fn touch_session(&self, _session: &str) -> impl Future<Output = SessionResult<()>> + Send {
             async move {
                 let now = Instant::now();
-                self.touches.lock().unwrap().push((now, input_at));
+                self.touches.lock().unwrap().push(now);
                 let scripted = self.touch_script.lock().unwrap().pop_front();
                 match scripted.unwrap_or(Scripted::Ok) {
                     Scripted::Ok => {
-                        // Like data-services: whatever is sent is stored, even if older.
+                        // Like data-services: the proxy may only set "now".
                         if let Some(renku) = self.renku.lock().unwrap().as_mut() {
-                            renku.last_interaction = input_at;
+                            renku.last_interaction = now;
                         }
                         Ok(())
                     }
@@ -603,14 +599,7 @@ mod tests {
 
         /// When each touch was sent.
         fn touches(&self) -> Vec<Duration> {
-            let touches = self.fake.touches.lock().unwrap();
-            self.since_start(&touches.iter().map(|(sent, _)| *sent).collect::<Vec<_>>())
-        }
-
-        /// The interaction time each touch reported.
-        fn reported(&self) -> Vec<Duration> {
-            let touches = self.fake.touches.lock().unwrap();
-            self.since_start(&touches.iter().map(|(_, at)| *at).collect::<Vec<_>>())
+            self.since_start(&self.fake.touches.lock().unwrap())
         }
 
         /// Renku's last interaction, in the model.
@@ -754,9 +743,8 @@ mod tests {
             timer.wait(30 * SEC).await;
             timer.input().await;
         }
-        // The first input at once; the tick at 5:00 reports the last one before it, at 4:30.
+        // The first input at once; the tick at 5:00 reports the ones after it.
         assert_eq!(timer.touches(), vec![30 * SEC, 5 * MIN]);
-        assert_eq!(timer.reported(), vec![30 * SEC, 4 * MIN + 30 * SEC]);
         assert_eq!(
             timer.reads(),
             2,
@@ -768,7 +756,6 @@ mod tests {
             timer.input().await;
         }
         assert_eq!(timer.touches().len(), 3, "one report per window");
-        assert_eq!(timer.reported()[2], 9 * MIN + 30 * SEC);
     }
 
     #[tokio::test(start_paused = true)]
@@ -780,15 +767,8 @@ mod tests {
             timer.input().await;
             timer.wait(SEC).await;
         }
-        // The tick at 60:00 reports the last keystroke, at 59:59.
         let expected: Vec<_> = (0..=12).map(|i| i * REFRESH_WINDOW).collect();
         assert_eq!(timer.touches(), expected);
-        for (sent, at) in timer.touches().iter().zip(timer.reported()) {
-            assert!(
-                *sent - at <= SEC,
-                "Renku hears of the keystroke just before the tick"
-            );
-        }
         assert!(timer.warns().is_empty());
         assert!(timer.disconnects().is_empty());
     }
@@ -849,29 +829,48 @@ mod tests {
             vec![30 * SEC, REFRESH_WINDOW],
             "the tick retries"
         );
-        assert_eq!(timer.reported()[1], MIN, "with the last keystroke");
         assert!(!timer.is_finished());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_deadline_follows_the_last_keystroke() {
+    async fn test_input_older_than_15_min_is_dropped() {
+        let timer = Timer::start();
+        timer.fake.script_touch(Scripted::Failed); // the report at the input
+        for _ in 0..4 {
+            timer.fake.script(Scripted::Failed); // the reads at 0:00, 5:00, 10:00 and 15:00
+        }
+        timer.wait_until(MIN).await;
+        timer.input().await;
+        assert_eq!(timer.touches(), vec![MIN]);
+
+        timer.wait_until(20 * MIN).await; // the API answers again, 19 min after the input
+        assert_eq!(
+            timer.touches(),
+            vec![MIN],
+            "the stale input is not sent as now"
+        );
+        assert_eq!(timer.reads(), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_deadline_follows_the_last_report() {
         let timer = Timer::start();
         timer.fake.renku(30 * MIN, 30 * MIN);
         timer.input().await; // reported at once
         timer.wait_until(4 * MIN).await;
-        timer.input().await; // reported by the tick at 5:00, as 4:00
+        timer.input().await; // reported by the tick at 5:00, as "now"
         assert_eq!(timer.touches(), vec![Duration::ZERO]);
 
         timer.wait_until(5 * MIN).await;
-        assert_eq!(timer.reported(), vec![Duration::ZERO, 4 * MIN]);
+        assert_eq!(timer.touches(), vec![Duration::ZERO, 5 * MIN]);
 
-        timer.wait_until(35 * MIN).await;
+        timer.wait_until(36 * MIN).await;
         assert_eq!(
             timer.warns().first(),
-            Some(&(24 * MIN)),
-            "warned 10 min before 30 min after the last keystroke"
+            Some(&(25 * MIN)),
+            "warned 10 min before 30 min after the last report"
         );
-        assert_eq!(timer.disconnects(), vec![34 * MIN - CLOSE_LEAD]);
+        assert_eq!(timer.disconnects(), vec![35 * MIN - CLOSE_LEAD]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -957,17 +956,16 @@ mod tests {
         assert_eq!(timer.touches(), vec![MIN], "the alarms survived the input");
         timer.wait(SEC).await;
         assert_eq!(timer.touches(), vec![MIN, 8 * MIN - CLOSE_LEAD]);
-        assert_eq!(timer.reported(), vec![MIN, 5 * MIN + 30 * SEC]);
         assert!(
             timer.disconnects().is_empty(),
             "the close reported the input instead"
         );
 
-        timer.wait_until(13 * MIN).await;
+        timer.wait_until(16 * MIN).await;
         assert_eq!(
             timer.disconnects(),
-            vec![12 * MIN + 30 * SEC - CLOSE_LEAD],
-            "7 min after the last keystroke"
+            vec![15 * MIN - 2 * CLOSE_LEAD],
+            "7 min after the report at the close"
         );
     }
 
