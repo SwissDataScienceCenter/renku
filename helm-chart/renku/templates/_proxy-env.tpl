@@ -32,8 +32,7 @@ Validate `global.proxy` and fail rendering on an unusable configuration.
 {{- end -}}
 
 {{/*
-NO_PROXY entries that only depend on `global` values. Safe to use from
-subcharts (e.g. keycloakx), where `.Values` is the subchart's values.
+NO_PROXY entries that only depend on `global` values.
 */}}
 {{- define "renku.proxy.baseHosts" -}}
 {{- $hosts := list "localhost" "127.0.0.1" ".svc" ".cluster.local" "kubernetes" "kubernetes.default" "kubernetes.default.svc" -}}
@@ -120,26 +119,6 @@ Usage: {{- with include "renku.proxy.env" . }}{{ . | nindent 12 }}{{ end }}
   "httpProxy" $proxy.httpProxy
   "httpsProxy" ($proxy.httpsProxy | default $proxy.httpProxy)
   "noProxy" (printf "%s,$(KUBERNETES_SERVICE_HOST)" (include "renku.proxy.noProxy" .))
-) | trim -}}
-{{- end -}}
-{{- end -}}
-
-{{/*
-Proxy env vars for the keycloakx subchart, rendered from its `extraEnv`
-through `tpl` (use it there as `{{- include "renku.proxy.env.keycloak" . }}`).
-Only reads `.Values.global`, since `.Values` there is the
-subchart's. Renders nothing when disabled.
-*/}}
-{{- define "renku.proxy.env.keycloak" -}}
-{{- $proxy := .Values.global.proxy | default dict -}}
-{{- if $proxy.enabled -}}
-{{- include "renku.proxy.validate" . -}}
-{{- $hosts := include "renku.proxy.baseHosts" . | fromJsonArray -}}
-{{- /* Leading newline so that `{{- include ... }}` in extraEnv works. */}}
-{{ include "renku.proxy.envVars" (dict
-  "httpProxy" $proxy.httpProxy
-  "httpsProxy" ($proxy.httpsProxy | default $proxy.httpProxy)
-  "noProxy" (printf "%s,$(KUBERNETES_SERVICE_HOST)" ($hosts | compact | uniq | join ","))
 ) | trim -}}
 {{- end -}}
 {{- end -}}

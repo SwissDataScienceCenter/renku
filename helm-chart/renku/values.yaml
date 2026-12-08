@@ -165,10 +165,11 @@ global:
   ## (including an external Keycloak) through an HTTP proxy.
   ## When enabled, every Renku container gets HTTP_PROXY, HTTPS_PROXY and NO_PROXY
   ## (upper and lower case), the UI server additionally gets NODE_USE_ENV_PROXY=1,
-  ## and the bundled Keycloak gets the same variables through keycloakx.extraEnv.
-  ## NOTE: if you override keycloakx.extraEnv, re-add the line
-  ##   {{- include "renku.proxy.env.keycloak" . }}
-  ## to it, otherwise Keycloak will not use the proxy.
+  ## and the bundled Keycloak gets the same variables through the `env` of its
+  ## Keycloak resource.
+  ## NOTE: setting keycloak.extraSpec.env replaces that list (lists are not
+  ## merged), so re-add the proxy variables there, otherwise Keycloak will not
+  ## use the proxy.
   ## The proxy settings are also passed to the data service for user sessions
   ## (NB_SESSIONS__PROXY__*).
   proxy:

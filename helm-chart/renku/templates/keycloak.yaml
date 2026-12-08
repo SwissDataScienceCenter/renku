@@ -28,6 +28,11 @@ additionalOptions:
   # Renku serves Keycloak under /auth on the main ingress.
   - name: http-relative-path
     value: /auth
+{{- with include "renku.proxy.env" . }}
+# Outgoing HTTP proxy, see global.proxy
+env:
+  {{- . | nindent 2 }}
+{{- end }}
 {{- with .Values.global.certificates.customCAs }}
 truststores:
   {{- range $index, $customCA := . }}
