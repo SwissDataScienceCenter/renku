@@ -64,6 +64,14 @@ The Keycloak operator is **not** part of this chart, if you want to use this opt
 Alternatively, you can install Keycloak yourself whichever way you want. However in both cases the Keycloak
 version you will deploy has to be the same or newer than what you are currently using in Renku.
 
+Removed legacy bitnami ``postgresql`` subchart. The chart refuses to render with the
+``postgresql`` section in the values.
+
+**Migrate the data before upgrading to this version.** Follow the
+`2.23.0 instructions <#upgrading-to-2-23-0>`_, verify the new database, and only then upgrade.
+
+Upgrading removes the old StatefulSet, Service and the ``<release>-postgresql`` secret. The PVC holding the legacy postgresql is untouched. The cleanup is left responsibility of the administrators.
+
 Upgrading to 2.23.0
 *************************
 This version deprecates bitnami ``postgresql`` (version ``14.2.4``).
@@ -84,7 +92,8 @@ connect to its read-write service, ``<release>-pg-rw``, instead of ``<release>-p
 
 The ``postgresql`` section stays, but only as a migration source: renku never connects to it again.
 Keep ``postgresql.enabled: true`` for as long as you need the old data reachable, so that nothing is
-deleted while you move it.
+deleted while you move it. It is removed entirely in the next version, so migrate migrate any services
+that use it before proceeding.
 
 Data migration
 +++++++++++++++
@@ -101,7 +110,8 @@ service can connect.
 restores them into the new one. Use this when the Cluster already exists, or for non-cnpg databases.
 
 Either way, keep the old volume until you have verified the new database. Once you are satisfied, set
-``postgresql.enabled: false`` and delete the section.
+``postgresql.enabled: false`` and delete the section. This has to be done before upgrading any
+further: later versions do not deploy the old instance at all.
 
 Upgrading to 0.27.0
 *******************
