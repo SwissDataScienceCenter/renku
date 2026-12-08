@@ -2,10 +2,10 @@
   "include": ["cypress/**/*.ts", "index.ts", "cypress.config.ts", "config.ts"],
   "module": "commonjs",
   "compilerOptions": {
-    "target": "es5",
+    "target": "es6",
     "declaration": true,
     "types": ["cypress", "node"],
-    "lib": ["es5", "dom"],
+    "lib": ["es6", "dom"],
     "outDir": "dist"
   }
 }
