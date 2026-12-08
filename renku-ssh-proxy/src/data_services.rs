@@ -1,6 +1,8 @@
 //! Module for interacting with the secret service.
 
+use crate::key_source::KeySource;
 use crate::keycloak::TokenProvider;
+use crate::secret_name::SecretName;
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use reqwest::Url;
@@ -10,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub struct Client {
-    base_url: Url,
+    secret_storage_service_url: Url,
     data_services_url: Url,
     client: reqwest::Client,
     token_provider: Arc<TokenProvider>,
@@ -73,16 +75,25 @@ struct SessionAuthorizeRequest {
     pub public_key: String,
 }
 
-fn make_url<I>(base: &Url, items: I) -> Result<Url>
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub struct SessionAuthorizeResponse {
+    pub target_host: String,
+    pub target_port: u16,
+    pub target_user: String,
+    pub host_key_pub: Option<KeySource>,
+    pub auth_key_priv: Option<SecretName>,
+}
+
+fn extend_url<I>(base_url: &Url, items: I) -> Result<Url>
 where
     I: IntoIterator,
     I::Item: AsRef<str>,
 {
-    let mut url = base.clone();
+    let mut url = base_url.clone();
     {
         let mut path = url
             .path_segments_mut()
-            .map_err(|_| eyre!("Cannot extends base url: {base}"))?;
+            .map_err(|_| eyre!("Cannot extend base url: {}", base_url))?;
         // A base ending in `/` would otherwise produce a double slash, which the route
         // does not serve.
         path.pop_if_empty();
@@ -91,33 +102,47 @@ where
     Ok(url)
 }
 
+#[derive(Clone, Debug)]
+pub struct AuthResult {
+    pub success: bool,
+    pub target_data: Option<SessionAuthorizeResponse>,
+}
+
 impl Client {
     pub fn new(
-        secret_service_url: &str,
+        secret_storage_service_url: &str,
         data_services_url: &str,
         token_provider: Arc<TokenProvider>,
         timeout: &Duration,
     ) -> Result<Client> {
-        let uri = Url::parse(secret_service_url)?;
-        let data_services_uri = Url::parse(data_services_url)?;
+        let secret_storage_service_url = Url::parse(secret_storage_service_url)?;
+        let data_services_url = Url::parse(data_services_url)?;
         let client = reqwest::Client::builder().timeout(*timeout).build()?;
         Ok(Client {
-            base_url: uri,
-            data_services_url: data_services_uri,
+            secret_storage_service_url,
+            data_services_url,
             client,
             token_provider,
         })
+    }
+
+    fn make_authorize_url(&self, session_name: &str) -> Result<Url> {
+        extend_url(
+            &self.secret_storage_service_url,
+            &[session_name, "authorize"],
+        )
+    }
+
+    fn make_interaction_url(&self, session_name: &str) -> Result<Url> {
+        extend_url(&self.data_services_url, &["session", session_name])
     }
 
     pub async fn authorize_session(
         &self,
         public_key: &PublicKey,
         session_name: &str,
-    ) -> Result<bool> {
-        let url = make_url(
-            &self.base_url,
-            &["internal", "sessions", session_name, "authorize"],
-        )?;
+    ) -> Result<AuthResult> {
+        let url = self.make_authorize_url(session_name)?;
         log::debug!("Call to: {}", url);
         let openssh_key = public_key.to_openssh()?;
         let payload = SessionAuthorizeRequest {
@@ -125,22 +150,32 @@ impl Client {
         };
         let resp = self.client.post(url).json(&payload).send().await?;
         let success = resp.status().is_success();
+        let mut target_data: Option<SessionAuthorizeResponse> = None;
         if success {
             log::debug!("Authorized session {session_name} via public-key");
+            if resp.status() == 200 {
+                let session_resp: SessionAuthorizeResponse = resp.json().await?;
+                target_data = Some(session_resp);
+            }
         } else {
             log::debug!("Failed to authorize public key: {}", payload.public_key);
             log::info!(
-                "Call to {} denied access to session {session_name}: {}",
-                self.base_url,
+                "Call to {:?} denied access to session {session_name}: {}",
+                self.secret_storage_service_url,
                 resp.status()
             );
         }
-        Ok(success)
+        Ok(AuthResult {
+            success,
+            target_data,
+        })
     }
 
     pub async fn touch_session(&self, session: &str) -> SessionResult<()> {
-        let url = make_url(&self.data_services_url, ["sessions", session])
+        let url = self
+            .make_interaction_url(session)
             .map_err(SessionError::Failed)?;
+
         log::debug!("Touch session interaction: {}", url);
         let resp = self
             .with_token(|token| {
@@ -161,8 +196,10 @@ impl Client {
     }
 
     pub async fn session_deadline(&self, session: &str) -> SessionResult<SessionDeadline> {
-        let url = make_url(&self.data_services_url, ["sessions", session])
+        let url = self
+            .make_interaction_url(session)
             .map_err(SessionError::Failed)?;
+
         log::debug!("Read session deadline: {}", url);
         let resp = self
             .with_token(|token| self.client.get(url.clone()).bearer_auth(token))
@@ -266,8 +303,11 @@ mod tests {
     #[test]
     fn test_make_url_ignores_a_trailing_slash() {
         let base = Url::parse("http://ds/api/data/").unwrap();
-        let url = make_url(&base, ["sessions", "s1"]).unwrap();
-        assert_eq!(url.as_str(), "http://ds/api/data/sessions/s1");
+        let url = extend_url(&base, &["s1", "interaction"]).unwrap();
+        assert_eq!(
+            url.as_str(),
+            "http://ds/api/data/internal/sessions/s1/interaction"
+        );
     }
 
     #[test]
