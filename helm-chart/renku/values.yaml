@@ -229,6 +229,12 @@ networkPolicies:
   ## List of namespaces that should be allowed all ingress to all services
   allowAllIngressFromNamespaces: []
   sshProxy:
+    ## Egress rules for the SSH proxy. The default allows DNS and traffic leaving the
+    ## cluster, which is needed to forward connections to the SSH proxies of remote
+    ## clusters, while blocking access to private IP ranges. If a remote cluster's SSH
+    ## proxy is reachable only on a private address, add a rule for it here.
+    ## The proxy additionally reaches Keycloak, data-services , secrets-storage and
+    ## sessions (same namespace) via rules hardcoded in the chart.
     egress:
       - to:
           # DNS resolution
