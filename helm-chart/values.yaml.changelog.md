@@ -23,6 +23,9 @@ the chart-wide `securityContext`.
 * EDIT `global.keycloak.password.value` now also drives realm provisioning on an external
 Keycloak. Set it alongside `global.keycloak.url` and the realm job creates the Renku realm and
 its clients there, on every upgrade. Leave it empty to manage the realm yourself.
+* EDIT `global.proxy` now reaches the bundled Keycloak through the `env` of the `Keycloak`
+resource instead of `keycloakx.extraEnv`. Setting `keycloak.extraSpec.env` replaces that list,
+so re-add the proxy variables there if you set it.
 
 ## Upgrading to Renku 2.24.0
 
