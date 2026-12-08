@@ -55,7 +55,16 @@ Most information related to upgrading from one chart version to another is cover
 in the `values changelog file <https://github.com/SwissDataScienceCenter/renku/blob/master/helm-chart/values.yaml.changelog.md>`_.
 For upgrades that require some steps other than modifying the values files to be executed, we add some instructions here.
 
-Upgrading to 2.22.0
+Upgrading to 2.XX.0
+*******************
+In this version, Renku retires the bundled Keycloak that came with the Renku Helm chart.
+Going forward, if requested, Renku can deploy the Keycloak custom resource (CR) via the `Keycloak Operator
+<https://www.keycloak.org/operator/installation>`_. 
+The Keycloak operator is **not** part of this chart, if you want to use this option install it before upgrading.
+Alternatively, you can install Keycloak yourself whichever way you want. However in both cases the Keycloak
+version you will deploy has to be the same or newer than what you are currently using in Renku.
+
+Upgrading to 2.23.0
 *************************
 This version deprecates bitnami ``postgresql`` (version ``14.2.4``).
 The proposed migration path is with `CloudNativePG <https://cloudnative-pg.io/>`_,

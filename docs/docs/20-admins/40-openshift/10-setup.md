@@ -9,22 +9,6 @@ there are some differences such as management of CRDs that must be done by an
 administrator. There are also RBAC rules that must be put into place that will
 require admin access.
 
-### CRDs
-
-Generate the CRDs out of the helm chart:
-
-```bash
-helm template --namespace renku renku renku/renku -f renku-values.yaml --set amalthea.deployCrd=true --set amalthea-sessions.deployCrd=true | yq e '. | select(.kind == "CustomResourceDefinition")' > renku-crds.yaml
-```
-
-:::warning
-The above command will give you the CRDs from the latest version of Renku. But
-you can select the CRDs from a specific Renku version by adding the
-`--version=x.x.x` flag to the `helm template` command. Using the latest version
-may cause problems or unpredictable behavior if you extract the resource from a
-different version of Renku than what you have or will install.
-:::
-
 ### RBAC
 
 The admin here needs to decide if the ["Resource Pool" feature](/docs/admins/operation/rps) will be used or not. If
@@ -628,7 +612,7 @@ start properly.
 Here follows a full configuration based on the minimal deployment values file.
 
 Beside Renku specific elements, customization of child charts are also required.
-Here we can see the changes to be applied to make KeycloakX, Redis and Solr start
+Here we can see the changes to be applied to make Redis and Solr start
 properly.
 
 PostgreSQL can be deployed by the CloudNativePG operator, you can deploy it yourself or use a managed PostgreSQL service. Note that If you decide to deploy PostgerSQL yourself we strongly recommend using the operator.
@@ -767,26 +751,6 @@ ingress:
     - hosts:
         - renku.apps.my-openshift.ch
       secretName: renku-renku-ch-tls
-keycloakx:
-  resources:
-    requests:
-      memory: 600Mi
-    limits:
-      memory: 600Mi
-  # added
-  podSecurityContext:
-    fsGroup: null
-
-  securityContext:
-    runAsUser: null
-    runAsGroup: null
-    runAsNonRoot: true
-    allowPrivilegeEscalation: false
-    capabilities:
-      drop: ["ALL"]
-    seccompProfile:
-      type: "RuntimeDefault"
-  # end added
 notebooks:
   oidc:
     allowUnverifiedEmail: true
