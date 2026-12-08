@@ -94,7 +94,7 @@ jobs:
       extra-values: ${{ steps.deploy-comment.outputs.extra-values }}
     steps:
       - id: deploy-comment
-        uses: SwissDataScienceCenter/renku-actions/check-pr-description@v1.23.1
+        uses: SwissDataScienceCenter/renku-actions/check-pr-description@leafty/fix-check-description
         with:
           pr_ref: ${{ github.event.number }}
 
