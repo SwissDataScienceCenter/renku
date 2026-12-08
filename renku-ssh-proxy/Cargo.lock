@@ -3469,6 +3469,7 @@ dependencies = [
  "ssh-key",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "toml",
  "vergen-gix",
  "wiremock",

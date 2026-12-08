@@ -8,6 +8,7 @@ use ssh_key::PublicKey;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::Instant;
 
 pub struct Client {
     base_url: Url,
@@ -17,9 +18,18 @@ pub struct Client {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionDeadline {
-    pub remaining: Option<Duration>,
-    pub alive: bool,
+/// The API's wall-clock timestamps are converted to `Instant`s when the response is parsed, so
+/// the rest of the proxy only deals with one clock.
+pub struct SessionStatus {
+    /// When Renku will hibernate the session. None if the session is not idle.
+    pub will_hibernate_at: Option<Instant>,
+    /// Whether the session is actively doing things (which includes running, starting or stopping).
+    /// I.e. it is not hibernated, completed (for a job) or failed.
+    pub is_active: bool,
+    /// When Renku last saw an interaction with the session, from any source (this proxy,
+    /// another connection, the Renku UI). None if Renku has no interaction recorded, or it is
+    /// older than anything an `Instant` can represent.
+    pub last_interaction: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -33,26 +43,66 @@ pub type SessionResult<T> = std::result::Result<T, SessionError>;
 /// Written with explicit `impl Future + Send` because `async fn` bounds cannot
 /// prove `Send` for `tokio::spawn`.
 pub(crate) trait SessionClient: Send + Sync {
-    fn touch_session(&self, session: &str) -> impl Future<Output = SessionResult<()>> + Send;
-    fn session_deadline(
+    /// Tells Renku the user interacted with the session at `input_at`.
+    fn touch_session(
         &self,
         session: &str,
-    ) -> impl Future<Output = SessionResult<SessionDeadline>> + Send;
+        input_at: Instant,
+    ) -> impl Future<Output = SessionResult<()>> + Send;
+    fn session_status(
+        &self,
+        session: &str,
+    ) -> impl Future<Output = SessionResult<SessionStatus>> + Send;
 }
 
 #[derive(serde::Deserialize)]
 struct SessionResponse {
-    status: SessionStatus,
+    #[serde(rename = "lastInteraction", default)]
+    last_interaction: Option<String>,
+    status: SessionResponseStatus,
 }
 
 #[derive(serde::Deserialize)]
-struct SessionStatus {
+struct SessionResponseStatus {
+    // Possible options from the API for state are:
+    // running, starting, stopping, failed, hibernated, succeeded.
+    // We don't use an enum for state just to be more resistant to API changes.
     state: String,
     will_hibernate_at: Option<String>,
 }
 
-fn parse_timestamp(value: Option<String>) -> Option<jiff::Timestamp> {
-    value.and_then(|s| s.parse::<jiff::Timestamp>().ok())
+impl SessionResponse {
+    // Parse and convert the response from the API into something easier to use internally.
+    fn to_status(&self) -> SessionResult<SessionStatus> {
+        // Read both clocks together: a wall-clock timestamp becomes an `Instant` through its
+        // distance from now.
+        let wall_now = jiff::Timestamp::now();
+        let now = Instant::now();
+        let deadline = self
+            .status
+            .will_hibernate_at
+            .as_deref()
+            .map(str::parse::<jiff::Timestamp>)
+            .transpose()
+            .map_err(|e| SessionError::Failed(e.into()))?;
+        let last_interaction = self
+            .last_interaction
+            .as_deref()
+            .map(str::parse::<jiff::Timestamp>)
+            .transpose()
+            .map_err(|e| SessionError::Failed(e.into()))?;
+        Ok(SessionStatus {
+            will_hibernate_at: remaining_from(deadline, wall_now).map(|left| now + left),
+            last_interaction: elapsed_since(last_interaction, wall_now)
+                .and_then(|ago| now.checked_sub(ago)),
+            // Only a terminal session is not alive: a readiness blip or a future
+            // Amalthea state must not stop the proxy's per-connection timer.
+            is_active: !matches!(
+                self.status.state.as_str(),
+                "hibernated" | "failed" | "succeeded"
+            ),
+        })
+    }
 }
 
 /// Whole seconds remaining until a deadline, rounded up so the proxy never closes early.
@@ -65,6 +115,35 @@ fn remaining_from(
         let secs = (nanos as u128).div_ceil(1_000_000_000);
         Duration::from_secs(secs as u64)
     })
+}
+
+/// Whole seconds since an interaction, rounded down so the proxy's own report never looks older
+/// than Renku's copy of it. A timestamp in the future (clock skew) counts as zero.
+fn elapsed_since(
+    last_interaction: Option<jiff::Timestamp>,
+    now: jiff::Timestamp,
+) -> Option<Duration> {
+    last_interaction.map(|at| {
+        let nanos = (now.as_nanosecond() - at.as_nanosecond()).max(0);
+        Duration::from_secs((nanos / 1_000_000_000) as u64)
+    })
+}
+
+/// Interactions more recent than this are reported as "now": Renku keeps whole seconds only.
+const REPORT_AS_NOW: Duration = Duration::from_secs(1);
+
+/// The `lastInteraction` value for an interaction `ago` before now.
+fn last_interaction_value(ago: Duration) -> String {
+    if ago < REPORT_AS_NOW {
+        return "now".to_string();
+    }
+    let at = jiff::SignedDuration::try_from(ago)
+        .ok()
+        .and_then(|ago| jiff::Timestamp::now().checked_sub(ago).ok());
+    match at {
+        Some(at) => at.to_string(),
+        None => "now".to_string(),
+    }
 }
 
 #[derive(serde::Serialize, Clone, Debug)]
@@ -138,18 +217,19 @@ impl Client {
         Ok(success)
     }
 
-    pub async fn touch_session(&self, session: &str) -> SessionResult<()> {
-        let url = make_url(&self.data_services_url, ["sessions", session])
-            .map_err(SessionError::Failed)?;
-        log::debug!("Touch session interaction: {}", url);
-        let resp = self
-            .with_token(|token| {
-                self.client
-                    .patch(url.clone())
-                    .bearer_auth(token)
-                    .json(&serde_json::json!({"lastInteraction": "now"}))
-            })
-            .await?;
+    /// Calls the data services API to set the session's lastInteraction to `input_at`.
+    pub async fn touch_session(&self, session: &str, input_at: Instant) -> SessionResult<()> {
+        // `Instant` has no wall-clock meaning: convert via how long ago it was.
+        let value = last_interaction_value(input_at.elapsed());
+        let mut resp = self.patch_last_interaction(session, &value).await?;
+        // data-services rejects a timestamp in its future with a 422. That only happens when
+        // this proxy's clock runs ahead and the interaction was moments ago, so "now" is close.
+        if resp.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY && value != "now" {
+            log::warn!(
+                "data-services rejected lastInteraction {value} for {session}; sending \"now\""
+            );
+            resp = self.patch_last_interaction(session, "now").await?;
+        }
         if resp.status().is_success() {
             Ok(())
         } else {
@@ -160,7 +240,25 @@ impl Client {
         }
     }
 
-    pub async fn session_deadline(&self, session: &str) -> SessionResult<SessionDeadline> {
+    async fn patch_last_interaction(
+        &self,
+        session: &str,
+        value: &str,
+    ) -> SessionResult<reqwest::Response> {
+        let url = make_url(&self.data_services_url, ["sessions", session])
+            .map_err(SessionError::Failed)?;
+        log::debug!("Touch session interaction ({value}): {url}");
+        self.with_token(|token| {
+            self.client
+                .patch(url.clone())
+                .bearer_auth(token)
+                .json(&serde_json::json!({ "lastInteraction": value }))
+        })
+        .await
+    }
+
+    // Calls the data services API to get the status of a Renku session.
+    pub async fn session_status(&self, session: &str) -> SessionResult<SessionStatus> {
         let url = make_url(&self.data_services_url, ["sessions", session])
             .map_err(SessionError::Failed)?;
         log::debug!("Read session deadline: {}", url);
@@ -181,17 +279,7 @@ impl Client {
                 color_eyre::Report::new(e).wrap_err("parsing the session deadline"),
             )
         })?;
-        let now = jiff::Timestamp::now();
-        let deadline = parse_timestamp(body.status.will_hibernate_at);
-        Ok(SessionDeadline {
-            remaining: remaining_from(deadline, now),
-            // Only a terminal session is not alive: a readiness blip or a future
-            // Amalthea state must not stop the proxy's per-connection timer.
-            alive: !matches!(
-                body.status.state.as_str(),
-                "hibernated" | "failed" | "succeeded"
-            ),
-        })
+        body.to_status()
     }
 
     async fn with_token<F>(&self, build: F) -> SessionResult<reqwest::Response>
@@ -233,15 +321,19 @@ impl Client {
     reason = "`async fn` in a trait cannot state the `Send` bound `tokio::spawn` needs"
 )]
 impl SessionClient for Client {
-    fn touch_session(&self, session: &str) -> impl Future<Output = SessionResult<()>> + Send {
-        async move { Client::touch_session(self, session).await }
-    }
-
-    fn session_deadline(
+    fn touch_session(
         &self,
         session: &str,
-    ) -> impl Future<Output = SessionResult<SessionDeadline>> + Send {
-        async move { Client::session_deadline(self, session).await }
+        input_at: Instant,
+    ) -> impl Future<Output = SessionResult<()>> + Send {
+        async move { Client::touch_session(self, session, input_at).await }
+    }
+
+    fn session_status(
+        &self,
+        session: &str,
+    ) -> impl Future<Output = SessionResult<SessionStatus>> + Send {
+        async move { Client::session_status(self, session).await }
     }
 }
 
@@ -338,10 +430,79 @@ mod tests {
             .mount(&ds)
             .await;
 
-        assert!(client_for(&kc, &ds).touch_session("s1").await.is_ok());
+        assert!(
+            client_for(&kc, &ds)
+                .touch_session("s1", Instant::now())
+                .await
+                .is_ok()
+        );
     }
 
-    async fn deadline_response(body: String, status: u16) -> SessionResult<SessionDeadline> {
+    #[tokio::test]
+    async fn test_touch_patches_an_older_interaction_with_its_timestamp() {
+        let kc = token_server(1, 200).await;
+        let ds = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .and(path(SESSION_PATH))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&ds)
+            .await;
+
+        let before = jiff::Timestamp::now();
+        client_for(&kc, &ds)
+            .touch_session("s1", Instant::now() - Duration::from_secs(90))
+            .await
+            .unwrap();
+        let after = jiff::Timestamp::now();
+
+        let requests = ds.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        let sent: jiff::Timestamp = body["lastInteraction"].as_str().unwrap().parse().unwrap();
+        let ago = jiff::SignedDuration::from_secs(90);
+        assert!(before - ago <= sent && sent <= after - ago, "sent {sent}");
+    }
+
+    #[tokio::test]
+    async fn test_touch_falls_back_to_now_when_the_timestamp_is_rejected() {
+        let kc = token_server(1, 200).await;
+        let ds = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .and(path(SESSION_PATH))
+            .and(body_string(r#"{"lastInteraction":"now"}"#))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&ds)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path(SESSION_PATH))
+            .respond_with(ResponseTemplate::new(422))
+            .expect(1)
+            .mount(&ds)
+            .await;
+
+        assert!(
+            client_for(&kc, &ds)
+                .touch_session("s1", Instant::now() - Duration::from_secs(5))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_elapsed_rounds_down_and_ignores_the_future() {
+        let now = jiff::Timestamp::from_second(1_000_000).unwrap();
+        let earlier = now - jiff::SignedDuration::from_millis(2_900);
+        let later = now + jiff::SignedDuration::from_secs(3);
+        assert_eq!(
+            elapsed_since(Some(earlier), now),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(elapsed_since(Some(later), now), Some(Duration::ZERO));
+        assert_eq!(elapsed_since(None, now), None);
+    }
+
+    async fn deadline_response(body: String, status: u16) -> SessionResult<SessionStatus> {
         let kc = token_server(1, 200).await;
         let ds = MockServer::start().await;
         Mock::given(method("GET"))
@@ -350,7 +511,7 @@ mod tests {
             .expect(1)
             .mount(&ds)
             .await;
-        client_for(&kc, &ds).session_deadline("s1").await
+        client_for(&kc, &ds).session_status("s1").await
     }
 
     #[tokio::test]
@@ -363,9 +524,12 @@ mod tests {
         );
 
         let deadline = deadline_response(body, 200).await.unwrap();
-        let remaining = deadline.remaining.unwrap().as_secs();
+        let now = Instant::now();
+        let remaining = (deadline.will_hibernate_at.unwrap() - now).as_secs();
         assert!((595..=605).contains(&remaining), "remaining={remaining}");
-        assert!(deadline.alive);
+        let idle = (now - deadline.last_interaction.unwrap()).as_secs();
+        assert!((295..=305).contains(&idle), "idle={idle}");
+        assert!(deadline.is_active);
     }
 
     #[tokio::test]
@@ -374,17 +538,20 @@ mod tests {
             r#"{"lastInteraction":null,"status":{"state":"running","will_hibernate_at":null}}"#
                 .to_string();
         let deadline = deadline_response(body, 200).await.unwrap();
-        assert_eq!(deadline.remaining, None);
-        assert!(deadline.alive);
+        assert_eq!(deadline.will_hibernate_at, None);
+        assert_eq!(deadline.last_interaction, None);
+        assert!(deadline.is_active);
     }
 
     #[tokio::test]
-    async fn test_deadline_unparseable_timestamps_are_none() {
+    async fn test_deadline_unparseable_timestamp_is_a_failure() {
         let body = r#"{"lastInteraction":"not-a-date","status":{"state":"running","will_hibernate_at":"13 o'clock"}}"#
             .to_string();
-        let deadline = deadline_response(body, 200).await.unwrap();
-        assert_eq!(deadline.remaining, None);
-        assert!(deadline.alive);
+        let result = deadline_response(body, 200).await;
+        assert!(
+            matches!(result, Err(SessionError::Failed(_))),
+            "an unparseable deadline is a failed read, not a missing deadline"
+        );
     }
 
     #[tokio::test]
@@ -403,7 +570,7 @@ mod tests {
                 r#"{{"lastInteraction":null,"status":{{"state":"{state}","will_hibernate_at":null}}}}"#
             );
             let deadline = deadline_response(body, 200).await.unwrap();
-            assert_eq!(deadline.alive, expected, "state={state}");
+            assert_eq!(deadline.is_active, expected, "state={state}");
         }
     }
 
@@ -440,7 +607,12 @@ mod tests {
             .mount(&ds)
             .await;
 
-        assert!(client_for(&kc, &ds).touch_session("s1").await.is_ok());
+        assert!(
+            client_for(&kc, &ds)
+                .touch_session("s1", Instant::now())
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -455,7 +627,9 @@ mod tests {
             .await;
 
         assert!(matches!(
-            client_for(&kc, &ds).touch_session("s1").await,
+            client_for(&kc, &ds)
+                .touch_session("s1", Instant::now())
+                .await,
             Err(SessionError::Failed(_))
         ));
     }
@@ -472,7 +646,9 @@ mod tests {
             .await;
 
         assert!(matches!(
-            client_for(&kc, &ds).touch_session("s1").await,
+            client_for(&kc, &ds)
+                .touch_session("s1", Instant::now())
+                .await,
             Err(SessionError::Failed(_))
         ));
     }
@@ -483,7 +659,9 @@ mod tests {
         let ds = MockServer::start().await;
 
         assert!(matches!(
-            client_for(&kc, &ds).touch_session("s1").await,
+            client_for(&kc, &ds)
+                .touch_session("s1", Instant::now())
+                .await,
             Err(SessionError::Failed(_))
         ));
         assert!(ds.received_requests().await.unwrap().is_empty());

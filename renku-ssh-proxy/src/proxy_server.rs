@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::Settings;
-use crate::activity::{Activity, REFRESH_WINDOW};
 use crate::data_services::Client;
 use color_eyre::eyre::{OptionExt, Result};
 use russh::keys::ssh_key::{HashAlg, PublicKey};
@@ -17,6 +16,7 @@ use russh::{client, server};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 /// Creates and runs a proxy server
 pub async fn serve_proxy(settings: &Settings) -> Result<()> {
@@ -138,11 +138,14 @@ pub struct ProxyHandler {
     channels: HashMap<ChannelId, mpsc::Sender<SshMsg>>,
     client: Arc<Client>,
     auth_key: Option<Arc<PrivateKey>>,
-    activity: Arc<Mutex<Activity>>,
     activity_notify: Arc<Notify>,
-    alive: Arc<AtomicBool>,
+    // Used to shut down the background activity tracking when the SSH connection is closed.
+    connection: CancellationToken,
     timer_started: Arc<AtomicBool>,
     shell_channels: Arc<Mutex<Vec<ChannelId>>>,
+    /// Whether the client got as far as SSH authentication. Kubelet TCP probes connect and close
+    /// without ever doing so; this keeps them out of the debug logs.
+    auth_attempted: bool,
 }
 
 impl ProxyHandler {
@@ -153,11 +156,11 @@ impl ProxyHandler {
             channels: HashMap::new(),
             client: Arc::new(client),
             auth_key: None,
-            activity: Arc::new(Mutex::new(Activity::default())),
             activity_notify: Arc::new(Notify::new()),
-            alive: Arc::new(AtomicBool::new(true)),
+            connection: CancellationToken::new(),
             timer_started: Arc::new(AtomicBool::new(false)),
             shell_channels: Arc::new(Mutex::new(Vec::new())),
+            auth_attempted: false,
         }
     }
 
@@ -246,15 +249,7 @@ impl ProxyHandler {
     }
 
     fn touch(&self) {
-        // A poison means a panic unwound through this per-connection lock, which nothing
-        // guarded here can cause: a poison is a bug, so fail loudly rather than hide it.
-        let mut activity = self.activity.lock().expect("activity mutex poisoned");
-        let reopened = !activity.is_active(REFRESH_WINDOW);
-        activity.touch();
-        drop(activity);
-        if reopened {
-            self.activity_notify.notify_one();
-        }
+        self.activity_notify.notify_one();
     }
 
     /// A tunnel-only connection (`ssh -N -L`) never opens a session channel, so a timer started
@@ -269,9 +264,8 @@ impl ProxyHandler {
         crate::timer::spawn_timer(
             self.client.clone(),
             target.host.clone(),
-            self.activity.clone(),
             self.activity_notify.clone(),
-            self.alive.clone(),
+            self.connection.clone(),
             Arc::new(ClientAlerts {
                 handle: session.handle(),
                 channels: self.shell_channels(),
@@ -295,6 +289,7 @@ impl server::Handler for ProxyHandler {
         user: &str,
         key: server::VerifiedPublicKey<'_>,
     ) -> Result<server::Auth> {
+        self.auth_attempted = true;
         let public_key = key.public_key;
         if self.target.is_none() || user.trim().is_empty() {
             log::warn!("No target host set!");
@@ -358,7 +353,8 @@ impl server::Handler for ProxyHandler {
         if !reply {
             self.touch();
         }
-        log::debug!("Sending data... {} bytes, reply={}", data.len(), reply);
+        // The log below will trigger for every key press and if left is really chatty.
+        log::trace!("Sending data... {} bytes, reply={}", data.len(), reply);
         self.forward(&channel, SshMsg::Data(data.to_vec())).await
     }
 
@@ -631,20 +627,30 @@ impl server::Server for ProxyHandler {
     type Handler = Self;
     fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
         let mut client = self.clone();
-        client.activity = Arc::new(Mutex::new(Activity::default()));
         client.activity_notify = Arc::new(Notify::new());
-        client.alive = Arc::new(AtomicBool::new(true));
+        client.connection = CancellationToken::new();
         client.timer_started = Arc::new(AtomicBool::new(false));
         client.shell_channels = Arc::new(Mutex::new(Vec::new()));
+        client.auth_attempted = false;
         client
     }
     fn handle_session_error(&mut self, error: <Self::Handler as russh::server::Handler>::Error) {
         let cause = error.downcast_ref::<russh::Error>();
         match cause {
-            Some(russh::Error::Disconnect) => log::debug!("Client disconnected: {error:#?}"),
-            Some(russh::Error::IO(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
-                log::debug!(
-                    "Connection closed without a disconnect message (probe or dropped client): {error:#?}"
+            // Kubelet TCP probes close with an RST (ConnectionReset), older ones with a FIN
+            // (UnexpectedEof), and some end up as a Disconnect. A client whose network drops looks
+            // the same; none is an error. Trace, so probes stay out of the debug logs: the handler's
+            // Drop still logs at debug for connections that got as far as authentication.
+            Some(russh::Error::Disconnect) => log::trace!("Client disconnected"),
+            Some(russh::Error::IO(err))
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                log::trace!(
+                    "Connection closed without a disconnect message (probe or dropped client): {:?}",
+                    err.kind()
                 );
             }
             _ => log::error!("Session error: {error:#?}"),
@@ -654,9 +660,13 @@ impl server::Server for ProxyHandler {
 
 impl Drop for ProxyHandler {
     fn drop(&mut self) {
-        log::debug!("Closing client. Clear all channels");
-        self.alive.store(false, Ordering::Relaxed);
-        self.activity_notify.notify_one();
+        if self.auth_attempted {
+            let host = self.target.as_ref().map_or("<none>", |t| t.host.as_str());
+            log::debug!("Closing the connection to session {host}. Clear all channels");
+        } else {
+            log::trace!("Closing a connection that never authenticated (likely a health probe)");
+        }
+        self.connection.cancel();
         self.channels.clear();
     }
 }
@@ -738,32 +748,19 @@ fn test_handler() -> ProxyHandler {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_touch_signals_only_after_the_window() {
+async fn test_every_touch_signals_the_timer() {
+    // Throttling touches to one per window is the timer's job, not the handler's.
     let mut template = test_handler();
     let handler = template.new_client(None);
     let notify = handler.activity_notify.clone();
-    assert!(
-        !handler.activity.lock().unwrap().is_active(REFRESH_WINDOW),
-        "no input yet"
-    );
-    handler.touch();
-    assert!(handler.activity.lock().unwrap().is_active(REFRESH_WINDOW));
-    tokio::time::timeout(Duration::from_millis(50), notify.notified())
-        .await
-        .expect("opening the window signals");
-    handler.touch();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), notify.notified())
-            .await
-            .is_err(),
-        "input inside the window does not signal"
-    );
-    tokio::time::advance(REFRESH_WINDOW).await;
-    assert!(!handler.activity.lock().unwrap().is_active(REFRESH_WINDOW));
     handler.touch();
     tokio::time::timeout(Duration::from_millis(50), notify.notified())
         .await
-        .expect("input after the window signals again");
+        .expect("the first input signals");
+    handler.touch();
+    tokio::time::timeout(Duration::from_millis(50), notify.notified())
+        .await
+        .expect("input inside the window signals too");
 }
 
 #[tokio::test(start_paused = true)]
@@ -772,20 +769,10 @@ async fn test_connections_do_not_share_activity() {
     let first = template.new_client(None);
     let second = template.new_client(None);
     let first_notify = first.activity_notify.clone();
-    assert!(!first.activity.lock().unwrap().is_active(REFRESH_WINDOW));
-    assert!(!second.activity.lock().unwrap().is_active(REFRESH_WINDOW));
     first.touch();
     tokio::time::timeout(Duration::from_millis(50), first_notify.notified())
         .await
         .expect("the first connection signals");
-    assert!(
-        first.activity.lock().unwrap().is_active(REFRESH_WINDOW),
-        "the first connection has its own window"
-    );
-    assert!(
-        !second.activity.lock().unwrap().is_active(REFRESH_WINDOW),
-        "the second connection starts closed"
-    );
     second.touch();
     tokio::time::timeout(Duration::from_millis(50), second.activity_notify.notified())
         .await
@@ -793,7 +780,7 @@ async fn test_connections_do_not_share_activity() {
     assert!(!Arc::ptr_eq(&first_notify, &second.activity_notify));
     drop(first);
     assert!(
-        second.alive.load(Ordering::Relaxed),
+        !second.connection.is_cancelled(),
         "closing one connection must not mark another dead"
     );
 }
@@ -802,11 +789,7 @@ async fn test_connections_do_not_share_activity() {
 async fn test_drop_marks_the_connection_dead() {
     let mut template = test_handler();
     let handler = template.new_client(None);
-    let alive = handler.alive.clone();
-    let notify = handler.activity_notify.clone();
+    let connection = handler.connection.clone();
     drop(handler);
-    assert!(!alive.load(Ordering::Relaxed));
-    tokio::time::timeout(Duration::from_millis(100), notify.notified())
-        .await
-        .expect("drop wakes the refresh task");
+    assert!(connection.is_cancelled());
 }
