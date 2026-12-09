@@ -75,8 +75,21 @@ spec:
               value: {{ .Values.sshProxy.sentry.environment | quote }}
             - name: SENTRY_SAMPLE_RATE
               value: {{ .Values.sshProxy.sentry.sampleRate | quote }}
-            - name: RENKU_SSH_PROXY_SECRET_SERVICE_URL
-              value: {{ .Values.sshProxy.authorizeConnectionUrl | quote }}
+            - name: RENKU_SSH_PROXY_DATA_SERVICES_URL
+              value: {{ (include "renku-main.data-service.url" .) | quote }}
+            - name: RENKU_SSH_PROXY_KEYCLOAK_URL
+              value: {{ .Values.sshProxy.keycloak.url | default (include "renku-main.keycloak.url" .) | quote }}
+            - name: RENKU_SSH_PROXY_KEYCLOAK_REALM
+              value: {{ .Values.sshProxy.keycloak.realm | quote }}
+            - name: RENKU_SSH_PROXY_KEYCLOAK_CLIENT_ID
+              value: "ssh-proxy"
+            - name: RENKU_SSH_PROXY_KEYCLOAK_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.sshProxy.keycloak.clientSecret | quote }}
+                  key: sshProxyClientSecret
+            - name: RENKU_SSH_PROXY_ENABLE_IDLE_CHECK
+              value: "false"
           volumeMounts:
             - mountPath: "/secrets/openSshHostKey"
               name: open-ssh-host-key

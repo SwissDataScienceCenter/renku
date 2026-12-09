@@ -13,6 +13,9 @@
 nameOverride: ""
 fullnameOverride: ""
 
+## The url of the main renku cluster.
+mainRenkuUrl:
+
 ## Service account, token secret, Role and RoleBinding that the main Renku deployment
 ## uses (through a kubeconfig) to manage sessions in this namespace.
 crossClusterAccess:
@@ -159,6 +162,14 @@ sshProxy:
     enabled: true
     ## Additional annotations that can be added to the service.
     annotations: {}
+  keycloak:
+    ## The url to renku keycloak. If empty, it will be constructed from the
+    ## `mainRenkuUrl` value.
+    url:
+    ## The keycloak client secret to use for this ssh-proxy.
+    clientSecret:
+    ## The keycloak realm.
+    realm: Renku
   ## The SSH host key this proxy presents to the main proxy connecting to it (hostkey-R).
   ## If not provided one is generated and kept stable across upgrades. The public part and its
   ## fingerprint are printed in the post-install/upgrade notes; register it with the main Renku
@@ -169,10 +180,6 @@ sshProxy:
   ## when the main cluster administrator registers this cluster; leave empty until then and set
   ## it via `helm upgrade` once you have it.
   authorizedKey: ""
-  ## URL of the main Renku deployment's  endpoint (data-services), used to authorize incoming
-  ## connections from the main proxy and resolve session targets.
-  ## Obtain this from the main cluster administrator.
-  authorizeConnectionUrl: ""
   ## Name of the Secret (created by this chart, in this namespace) holding the keys mounted into
   ## every session so this remote proxy can reach it over SSH (`authorized_keys`, `ssh_host_ed25519_key`).
   ## Must match `session_secret_name` used when registering this remote cluster with the main deployment.
