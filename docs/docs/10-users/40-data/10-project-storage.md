@@ -11,7 +11,7 @@ In your project’s dashboard:
    Note that you need access to at least one resource pool with available storage quota
    in order to create a project storage.
 3. Set the properties in the form:  
-   i. **Storage quota**: Pick the storage quota to use.   
+   i. **Storage quota**: Pick the storage quota to use.  
    ii. **Storage size**: Project storage size to provision (in GB)  
    iii. **Mount point**: This is where the project storage will be mounted. You can either specify an absolute path (starting with `/`) or a relative path (relative to your session&apos;s working directory).
 4. Click on **+ Add project storage**
