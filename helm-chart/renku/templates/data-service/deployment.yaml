@@ -191,6 +191,9 @@ spec:
                 fieldRef:
                   apiVersion: v1
                   fieldPath: metadata.namespace
+            # Without the ClusterRole for priority classes, sessions in pools without a quota get no priority class.
+            - name: NB_SESSIONS__DEFAULT_PRIORITY_CLASS_ENABLED
+              value: {{ .Values.dataService.rbac.enableResourcePool | toString | quote }}
             - name: NB_SESSIONS__OIDC__CLIENT_SECRET
               valueFrom:
                 secretKeyRef:
