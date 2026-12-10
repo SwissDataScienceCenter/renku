@@ -84,6 +84,9 @@ struct Cli {
     /// Client inactivity timeout.
     #[arg(long)]
     inactivity_timeout: Option<HumanDuration>,
+
+    #[arg(long, env = "RENKU_SSH_PROXY_ENABLE_IDLE_CHECK")]
+    enable_idle_check: Option<bool>,
 }
 
 /// Config-file schema. Every field is optional so partial files work.
@@ -107,6 +110,7 @@ struct FileConfig {
     keycloak_client_secret: Option<String>,
     data_services_url: Option<String>,
     data_services_timeout: Option<HumanDuration>,
+    enable_idle_check: Option<bool>,
 }
 
 impl Default for FileConfig {
@@ -127,6 +131,7 @@ impl Default for FileConfig {
             keycloak_client_secret: None,
             data_services_url: None,
             data_services_timeout: Some(HumanDuration(Duration::from_mins(1))),
+            enable_idle_check: None,
         }
     }
 }
@@ -199,6 +204,7 @@ pub struct Settings {
     pub data_services_timeout: Duration,
     pub keycloak: KeycloakSettings,
     pub data_services_url: String,
+    pub enable_idle_check: bool,
 }
 
 fn resolve_data_services(cli: &Cli, file: &FileConfig) -> Result<(KeycloakSettings, String)> {
@@ -277,6 +283,11 @@ impl Settings {
             .unwrap()
             .0;
 
+        let enable_idle_check = cli
+            .enable_idle_check
+            .or(file.enable_idle_check)
+            .unwrap_or(true);
+
         // expose as config if ops ever need tuning.
         // Keepalives reap half-open clients and keep NAT/LB idle-timeouts from
         // silently dropping long-lived interactive sessions.
@@ -331,6 +342,7 @@ impl Settings {
             data_services_timeout,
             keycloak,
             data_services_url,
+            enable_idle_check,
         })
     }
 

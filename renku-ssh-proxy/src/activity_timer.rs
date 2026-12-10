@@ -3,12 +3,12 @@ use crate::activity::REFRESH_WINDOW;
 use crate::data_services::Client;
 use russh::ChannelId;
 use russh::server;
-#[cfg(test)]
-use tokio::sync::futures::Notified;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
+#[cfg(test)]
+use tokio::sync::futures::Notified;
 
 #[derive(Debug)]
 pub struct ActivityTimer {
@@ -109,7 +109,7 @@ impl ActivityTimer {
 
     /// A tunnel-only connection (`ssh -N -L`) never opens a session channel, so a timer started
     /// from `channel_open_session` would miss keepalive, warning and close.
-    pub(crate) fn start_timer(
+    pub fn start_timer(
         self: &Arc<Self>,
         session: &mut server::Session,
         target_host: String,

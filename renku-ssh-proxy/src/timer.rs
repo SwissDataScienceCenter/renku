@@ -1,10 +1,10 @@
-use crate::activity::{REFRESH_WINDOW};
+use crate::activity::REFRESH_WINDOW;
 use crate::activity_timer::ActivityTimer;
 use crate::data_services::{SessionClient, SessionDeadline, SessionError};
 use crate::warning::{TimerAction, WARN_LEAD, decide, warning_line};
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -220,7 +220,7 @@ fn next_wake(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::activity::{REFRESH_WINDOW};
+    use crate::activity::REFRESH_WINDOW;
     use crate::data_services::{SessionClient, SessionDeadline, SessionError, SessionResult};
     use color_eyre::eyre::eyre;
     use std::collections::VecDeque;
