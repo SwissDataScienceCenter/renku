@@ -1298,7 +1298,7 @@ dataService:
     # The feature is based on Kubernetes PriorityClasses, which are non-namespaced, therefore to access that resource
     # the data-service service account needs a ClusterRole and the corresponding ClusterRoleBinding.
     # If you are not allowed to create ClusterRoles in your cluster, you can disable the feature by setting
-    # `enableResourcePool` to false.
+    # `enableResourcePool` to false. Sessions in pools without a quota then run without a priority class.
     enableResourcePool: true
   capacityReservation:
     # Creates a PriorityClass with value -1 for placeholder pods so they are evicted
@@ -1309,12 +1309,12 @@ dataService:
     existingPriorityClass: ""
   image:
     repository: renku/renku-data-service
-    tag: "0.92.0"
+    tag: "0.94.0"
     pullPolicy: IfNotPresent
   k8sWatcher:
     image:
       repository: renku/data-service-k8s-watcher
-      tag: "0.92.0"
+      tag: "0.94.0"
       pullPolicy: IfNotPresent
     resources: {}
     sentry:
@@ -1325,7 +1325,7 @@ dataService:
   dataTasks:
     image:
       repository: renku/data-service-data-tasks
-      tag: "0.92.0"
+      tag: "0.94.0"
       pullPolicy: IfNotPresent
     resources: {}
     enableResourceRequestTracking: false
@@ -1564,7 +1564,7 @@ authz:
 secretsStorage:
   image:
     repository: renku/secrets-storage
-    tag: "0.92.0"
+    tag: "0.94.0"
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
