@@ -129,12 +129,12 @@ impl Client {
     fn make_authorize_url(&self, session_name: &str) -> Result<Url> {
         extend_url(
             &self.secret_storage_service_url,
-            &[session_name, "authorize"],
+            &["internal", "sessions", session_name, "authorize"],
         )
     }
 
     fn make_interaction_url(&self, session_name: &str) -> Result<Url> {
-        extend_url(&self.data_services_url, &["session", session_name])
+        extend_url(&self.data_services_url, &["sessions", session_name])
     }
 
     pub async fn authorize_session(
@@ -304,9 +304,31 @@ mod tests {
     fn test_make_url_ignores_a_trailing_slash() {
         let base = Url::parse("http://ds/api/data/").unwrap();
         let url = extend_url(&base, &["s1", "interaction"]).unwrap();
+        assert_eq!(url.as_str(), "http://ds/api/data/s1/interaction");
+    }
+
+    #[test]
+    fn test_authorize_url_correct_path() {
+        let base = "http://ds/api/data/";
+        let empty: String = "".into();
+        let kss = KeycloakSettings {
+            url: "http://kc".into(),
+            realm: empty.clone(),
+            client_id: empty.clone(),
+            client_secret: empty.clone(),
+        };
+        let tp = TokenProvider::new(&kss, &Duration::ZERO).unwrap();
+        let client = Client::new(base, base, Arc::new(tp), &Duration::ZERO).unwrap();
+        let authorize_url = client.make_authorize_url("session-1").unwrap();
         assert_eq!(
-            url.as_str(),
-            "http://ds/api/data/internal/sessions/s1/interaction"
+            authorize_url,
+            Url::parse("http://ds/api/data/internal/sessions/session-1/authorize").unwrap()
+        );
+
+        let interaction_url = client.make_interaction_url("session-1").unwrap();
+        assert_eq!(
+            interaction_url,
+            Url::parse("http://ds/api/data/sessions/session-1").unwrap()
         );
     }
 
