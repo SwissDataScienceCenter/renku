@@ -55,7 +55,7 @@ Most information related to upgrading from one chart version to another is cover
 in the `values changelog file <https://github.com/SwissDataScienceCenter/renku/blob/master/helm-chart/values.yaml.changelog.md>`_.
 For upgrades that require some steps other than modifying the values files to be executed, we add some instructions here.
 
-Upgrading to 2.XX.0
+Upgrading to 2.25.0
 *******************
 In this version, Renku retires the bundled Keycloak that came with the Renku Helm chart.
 Going forward, if requested, Renku can deploy the Keycloak custom resource (CR) via the `Keycloak Operator
