@@ -16,7 +16,6 @@ whether SSH is enabled on your deployment.
 While SSH access works for sessions whose environment is **built from code** (code-based environments),
 global environments and custom-image environments are not supported yet.
 
-
 ## Prerequisites
 
 - An SSH client on your computer.
@@ -119,8 +118,9 @@ above.
 ## When you're done
 
 Close the SSH connection or the VS Code window. Then **pause or shut down the
-session in RenkuLab** so it doesn't keep using resources. You can do it through 
+session in RenkuLab** so it doesn't keep using resources. You can do it through
 the [Renku CLI](../../../cli/cli-reference) with the following command:
+
 ```bash
 rnk session stop <session-id>
 ```
