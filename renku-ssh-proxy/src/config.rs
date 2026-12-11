@@ -92,8 +92,12 @@ struct Cli {
     #[arg(long, env = "RENKU_SSH_PROXY_AUTHORIZED_KEYS")]
     authorized_keys_file: Option<PathBuf>,
 
-    /// When set to true (default is false), the authorized_keys_file will always be checked. If it is
-    /// not specified, empty or doesn't exist, all public keys are rejected.
+    /// When set to true (default is false), the authorized_keys_file will always be checked. If
+    /// the key file is not specified, empty or doesn't exist, all incoming connections are rejected.
+    ///
+    /// When set to false, the incoming connections are passed through and then checked for session
+    /// access against the data services. This is set to true only on remote clusters so that the remote
+    /// proxy is accessible only from the main renku proxy and no one else.
     #[arg(long, env = "RENKU_SSH_PROXY_REQUIRE_AUTHORIZED_KEYS")]
     require_authorized_keys: Option<bool>,
 }

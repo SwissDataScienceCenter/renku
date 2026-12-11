@@ -13,7 +13,7 @@
 nameOverride: ""
 fullnameOverride: ""
 
-## The url of the main renku cluster.
+## The url of the main renku deployment (e.g. https://renkulab.io).
 mainRenkuUrl:
 
 ## Service account, token secret, Role and RoleBinding that the main Renku deployment
