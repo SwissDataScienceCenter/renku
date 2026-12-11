@@ -139,6 +139,7 @@ impl server::Server for ProxyServer {
             client: self.client.clone(),
             auth_key: self.auth_key.clone(),
             activity_timer: self.idle_check.then(|| Arc::new(ActivityTimer::new())),
+            session_name: None,
         }
     }
 
@@ -169,21 +170,23 @@ pub struct ProxyHandler {
     client: Arc<Client>,
     auth_key: Option<Arc<PrivateKey>>,
     activity_timer: Option<Arc<ActivityTimer>>,
+    session_name: Option<String>,
 }
 
 impl ProxyHandler {
-    fn set_target_host<T: AsRef<str>>(&mut self, host: T) {
+    fn set_session_name<T: AsRef<str>>(&mut self, sn: T) {
+        self.session_name = Some(sn.as_ref().to_string());
         if let Some(t) = &mut self.target {
-            t.host = host.as_ref().to_string();
+            t.host = sn.as_ref().to_string();
         }
     }
 
     fn start_timer(&mut self, session: &mut server::Session) {
-        let Some(target) = &self.target else {
+        let Some(session_name) = &self.session_name else {
             return;
         };
         if let Some(timer) = &self.activity_timer {
-            timer.start_timer(session, target.host.clone(), self.client.clone());
+            timer.start_timer(session, session_name.clone(), self.client.clone());
         }
     }
 
@@ -296,9 +299,9 @@ impl server::Handler for ProxyHandler {
             log::warn!("No target host set!");
             return Ok(server::Auth::reject());
         }
-        // The username is the session hostname
-        log::debug!("Setting target host to {user}");
-        self.set_target_host(user);
+        // The username is the session name
+        log::debug!("Setting session name to {user}");
+        self.set_session_name(user);
         match self.client.authorize_session(public_key, user).await {
             Ok(AuthResult {
                 success: true,
