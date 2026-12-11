@@ -59,6 +59,8 @@ spec:
             - name: RENKU_SSH_PROXY_AUTHORIZED_KEYS
               value: "/secrets/authorizedKeys/authorized_keys"
             {{- end }}
+            - name: RENKU_SSH_PROXY_REQUIRE_AUTHORIZED_KEYS
+              value: "true"
             - name: RENKU_SSH_PROXY_LISTEN
               value: "0.0.0.0:2222"
             - name: RENKU_SSH_PROXY_TARGET_PORT
@@ -161,7 +163,6 @@ spec:
         - name: authorized-keys
           secret:
             secretName: {{ $fullname }}-ssh-proxy-authorized-key
-            defaultMode: 0400
         {{- end }}
         {{- include "renku-remote.certificates.volumes" . | nindent 8 }}
 {{- end }}

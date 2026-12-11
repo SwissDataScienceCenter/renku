@@ -4,6 +4,7 @@
 use crate::keycloak::KeycloakSettings;
 use crate::proxy_server::Target;
 use crate::ssh_key;
+use crate::ssh_key::AuthorizedKeys;
 use crate::ssh_key::SessionAuthKey;
 use clap::CommandFactory;
 use clap::Parser;
@@ -86,6 +87,15 @@ struct Cli {
     /// Enable/Disable the activity timer used to warn about idle sessions. Default is true.
     #[arg(long, env = "RENKU_SSH_PROXY_ENABLE_IDLE_CHECK")]
     enable_idle_check: Option<bool>,
+
+    /// A file with public keys that are checked for incoming connections. If not specified, this check is skipped.
+    #[arg(long, env = "RENKU_SSH_PROXY_AUTHORIZED_KEYS")]
+    authorized_keys_file: Option<PathBuf>,
+
+    /// When set to true (default is false), the authorized_keys_file will always be checked. If it is
+    /// not specified, empty or doesn't exist, all public keys are rejected.
+    #[arg(long, env = "RENKU_SSH_PROXY_REQUIRE_AUTHORIZED_KEYS")]
+    require_authorized_keys: Option<bool>,
 }
 
 /// Config-file schema. Every field is optional so partial files work.
@@ -109,6 +119,8 @@ struct FileConfig {
     data_services_url: Option<String>,
     data_services_timeout: Option<HumanDuration>,
     enable_idle_check: Option<bool>,
+    authorized_keys_file: Option<PathBuf>,
+    require_authorized_keys: Option<bool>,
 }
 
 impl Default for FileConfig {
@@ -129,6 +141,8 @@ impl Default for FileConfig {
             data_services_url: None,
             data_services_timeout: Some(HumanDuration(Duration::from_mins(1))),
             enable_idle_check: None,
+            authorized_keys_file: None,
+            require_authorized_keys: None,
         }
     }
 }
@@ -201,6 +215,7 @@ pub struct Settings {
     pub keycloak: KeycloakSettings,
     pub data_services_url: String,
     pub enable_idle_check: bool,
+    pub authorized_keys: Option<AuthorizedKeys>,
 }
 
 fn resolve_data_services(cli: &Cli, file: &FileConfig) -> Result<(KeycloakSettings, String)> {
@@ -320,6 +335,29 @@ impl Settings {
             .unwrap()
             .0;
 
+        let authorized_keys_file = cli.authorized_keys_file.or(file.authorized_keys_file);
+        let require_authorized_keys = cli
+            .require_authorized_keys
+            .or(file.require_authorized_keys)
+            .unwrap_or(false);
+
+        let mut authorized_keys: Option<AuthorizedKeys> = None;
+        if require_authorized_keys {
+            if let Some(file) = authorized_keys_file.as_deref() {
+                if file.exists() {
+                    authorized_keys = Some(AuthorizedKeys::load_file(file)?);
+                } else {
+                    log::info!(
+                        "The authorized_keys_file '{}' does not exist! Continue with an empty one.",
+                        file.display()
+                    );
+                    authorized_keys = Some(AuthorizedKeys::empty());
+                }
+            } else {
+                authorized_keys = Some(AuthorizedKeys::empty());
+            }
+        }
+
         Ok(Settings {
             listen,
             host_key_file,
@@ -331,6 +369,7 @@ impl Settings {
             keycloak,
             data_services_url,
             enable_idle_check,
+            authorized_keys,
         })
     }
 
@@ -354,6 +393,92 @@ fn default_config_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_require_authorized_keys_file() {
+        let private_key_path =
+            std::env::temp_dir().join(format!("private-key-{}", std::process::id()));
+        std::fs::write(
+            &private_key_path,
+            "-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+QyNTUxOQAAACDnqr6Y9WFtTmnF/bZ/gjtXJGctq96LGeiax4m4rST8eQAAAJCgBVQnoAVU
+JwAAAAtzc2gtZWQyNTUxOQAAACDnqr6Y9WFtTmnF/bZ/gjtXJGctq96LGeiax4m4rST8eQ
+AAAEA+mPxALh59Qy7ARQCY/0AMC6ALI8O/UWNHDX4H9Bc4ueeqvpj1YW1OacX9tn+CO1ck
+Zy2r3osZ6JrHibitJPx5AAAACmVpa2VAcHNhcmEBAgM=
+-----END OPENSSH PRIVATE KEY-----",
+        )
+        .unwrap();
+        let priv_key = private_key_path.into_string().unwrap();
+
+        let authorized_keys_path =
+            std::env::temp_dir().join(format!("authorized-key-{}", std::process::id()));
+        std::fs::write(
+            &authorized_keys_path,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOeqvpj1YW1OacX9tn+CO1ckZy2r3osZ6JrHibitJPx5",
+        )
+        .unwrap();
+        let auth_key = authorized_keys_path.into_string().unwrap();
+
+        let mut cli = Cli::try_parse_from([
+            "renku-ssh-proxy",
+            "--keycloak-url",
+            "test",
+            "--host-key",
+            &priv_key,
+        ])
+        .unwrap();
+        let settings = Settings::resolve(cli, FileConfig::default()).unwrap();
+        // when authorized_keys file is not required, it should be None
+        assert_eq!(settings.authorized_keys, None);
+
+        cli = Cli::try_parse_from([
+            "renku-ssh-proxy",
+            "--keycloak-url",
+            "test",
+            "--host-key",
+            &priv_key,
+            "--require-authorized-keys",
+            "true",
+        ])
+        .unwrap();
+        let settings = Settings::resolve(cli, FileConfig::default()).unwrap();
+        // when no authorized_keys file is given, it should use an empty one
+        assert_eq!(settings.authorized_keys, Some(AuthorizedKeys::empty()));
+
+        cli = Cli::try_parse_from([
+            "renku-ssh-proxy",
+            "--keycloak-url",
+            "test",
+            "--host-key",
+            &priv_key,
+            "--require-authorized-keys",
+            "true",
+            "--authorized-keys-file",
+            "test",
+        ])
+        .unwrap();
+        // non existing file should map to an empty authorized_keys
+        let settings = Settings::resolve(cli, FileConfig::default()).unwrap();
+        // when non-existing authorized_keys file is given, it should use an empty one
+        assert_eq!(settings.authorized_keys, Some(AuthorizedKeys::empty()));
+
+        cli = Cli::try_parse_from([
+            "renku-ssh-proxy",
+            "--keycloak-url",
+            "test",
+            "--host-key",
+            &priv_key,
+            "--require-authorized-keys",
+            "true",
+            "--authorized-keys-file",
+            &auth_key,
+        ])
+        .unwrap();
+        let settings = Settings::resolve(cli, FileConfig::default()).unwrap();
+        assert!(settings.authorized_keys.is_some());
+        assert!(!settings.authorized_keys.unwrap().is_empty());
+    }
 
     #[test]
     fn test_data_services_config_rejects_missing_values() {
