@@ -9,7 +9,7 @@ use crate::Settings;
 
 use crate::activity_timer::ActivityTimer;
 use crate::data_services::{AuthResult, Client, SessionAuthorizeResponse};
-use crate::ssh_key::SessionAuthKey;
+use crate::ssh_key::{AuthorizedKeys, SessionAuthKey};
 use color_eyre::eyre::{OptionExt, Result};
 use russh::keys::ssh_key::{HashAlg, PublicKey};
 use russh::keys::{PrivateKey, PrivateKeyWithHashAlg};
@@ -26,7 +26,6 @@ pub async fn serve_proxy(settings: &Settings) -> Result<()> {
         &settings.data_services_timeout,
     )?);
     let client = Client::new(
-        &settings.secret_service_url,
         &settings.data_services_url,
         token_provider,
         &settings.data_services_timeout,
@@ -34,7 +33,8 @@ pub async fn serve_proxy(settings: &Settings) -> Result<()> {
     let mut ph = ProxyServer::new(client)
         .with_target(settings.target.clone())
         .with_auth_key(settings.session_auth_key.0.clone())
-        .with_idle_check(settings.enable_idle_check);
+        .with_idle_check(settings.enable_idle_check)
+        .with_authorized_keys(settings.authorized_keys.clone());
     let socket = TcpListener::bind(settings.listen).await?;
     let server = ph.run_on_socket(settings.ssh_server_config.clone(), &socket);
     server.await?;
@@ -100,6 +100,7 @@ pub struct ProxyServer {
     client: Arc<Client>,
     auth_key: Option<Arc<PrivateKey>>,
     idle_check: bool,
+    authorized_keys: Option<Arc<AuthorizedKeys>>,
 }
 
 impl ProxyServer {
@@ -109,7 +110,16 @@ impl ProxyServer {
             client: Arc::new(client),
             auth_key: None,
             idle_check: true,
+            authorized_keys: None,
         }
+    }
+
+    pub fn with_authorized_keys(mut self, ak: Option<AuthorizedKeys>) -> Self {
+        match ak {
+            None => self.authorized_keys = None,
+            Some(k) => self.authorized_keys = Some(Arc::new(k)),
+        };
+        self
     }
 
     pub fn with_target(mut self, target: Target) -> Self {
@@ -140,6 +150,7 @@ impl server::Server for ProxyServer {
             auth_key: self.auth_key.clone(),
             activity_timer: self.idle_check.then(|| Arc::new(ActivityTimer::new())),
             session_name: None,
+            authorized_keys: self.authorized_keys.clone(),
         }
     }
 
@@ -171,6 +182,7 @@ pub struct ProxyHandler {
     auth_key: Option<Arc<PrivateKey>>,
     activity_timer: Option<Arc<ActivityTimer>>,
     session_name: Option<String>,
+    authorized_keys: Option<Arc<AuthorizedKeys>>,
 }
 
 impl ProxyHandler {
@@ -299,6 +311,16 @@ impl server::Handler for ProxyHandler {
             log::warn!("No target host set!");
             return Ok(server::Auth::reject());
         }
+
+        // if authorized_keys is present, check it
+        if let Some(ak) = self.authorized_keys.as_deref() {
+            log::debug!("Checking authorized_keys file");
+            if !ak.is_authorized(public_key) {
+                log::info!("Public key not in authorized key file");
+                return Ok(server::Auth::reject());
+            }
+        }
+
         // The username is the session name
         log::debug!("Setting session name to {user}");
         self.set_session_name(user);
@@ -721,13 +743,7 @@ fn test_handler() -> ProxyServer {
         )
         .unwrap(),
     );
-    let client = Client::new(
-        "http://127.0.0.1:1",
-        "http://127.0.0.1:1",
-        provider,
-        &Duration::from_secs(1),
-    )
-    .unwrap();
+    let client = Client::new("http://127.0.0.1:1", provider, &Duration::from_secs(1)).unwrap();
     ProxyServer::new(client)
 }
 

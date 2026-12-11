@@ -64,3 +64,17 @@ app.kubernetes.io/name: {{ include "renku-remote.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/component: ssh-proxy
 {{- end -}}
+
+{{/*
+Main keycloak url
+*/}}
+{{- define "renku-main.keycloak.url" -}}
+{{- printf "%s/auth" .Values.mainRenkuUrl -}}
+{{- end -}}
+
+{{/*
+Main Data-Service Url
+*/}}
+{{- define "renku-main.data-service.url" -}}
+{{- printf "%s/api/data" .Values.mainRenkuUrl -}}
+{{- end -}}
