@@ -1,12 +1,12 @@
-use crate::activity::{Activity, REFRESH_WINDOW};
+use crate::activity::REFRESH_WINDOW;
+use crate::activity_timer::ActivityTimer;
 use crate::data_services::{SessionClient, SessionDeadline, SessionError};
 use crate::warning::{TimerAction, WARN_LEAD, decide, warning_line};
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tokio::sync::Notify;
+
 use tokio::time::Instant;
 
 pub(crate) const DISCONNECT_REASON: &str = "Session paused due to inactivity";
@@ -19,22 +19,22 @@ pub(crate) trait SessionAlerts: Send + Sync {
 pub(crate) fn spawn_timer<C: SessionClient + 'static, A: SessionAlerts + 'static>(
     client: Arc<C>,
     session: String,
-    activity: Arc<Mutex<Activity>>,
-    notify: Arc<Notify>,
-    alive: Arc<AtomicBool>,
+    timer: Arc<ActivityTimer>,
     alerts: Arc<A>,
 ) {
-    tokio::spawn(run_timer(client, session, activity, notify, alive, alerts));
+    tokio::spawn(run_timer(client, session, timer, alerts));
 }
 
 pub(crate) async fn run_timer<C: SessionClient, A: SessionAlerts>(
     client: Arc<C>,
     session: String,
-    activity: Arc<Mutex<Activity>>,
-    notify: Arc<Notify>,
-    alive: Arc<AtomicBool>,
+    activity_timer: Arc<ActivityTimer>,
     alerts: Arc<A>,
 ) {
+    let activity = &activity_timer.activity;
+    let notify = &activity_timer.activity_notify;
+    let alive = &activity_timer.alive;
+
     // `(read_at, deadline)` from the last successful read, so its remaining time can age.
     let mut last_read: Option<(Instant, SessionDeadline)> = None;
     let mut last_touch: Option<Instant> = None;
@@ -220,11 +220,11 @@ fn next_wake(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::activity::{Activity, REFRESH_WINDOW};
+    use crate::activity::REFRESH_WINDOW;
     use crate::data_services::{SessionClient, SessionDeadline, SessionError, SessionResult};
     use color_eyre::eyre::eyre;
     use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::sync::Notify;
@@ -371,9 +371,7 @@ mod tests {
 
     struct Timer {
         fake: Arc<FakeClient>,
-        activity: Arc<Mutex<Activity>>,
-        notify: Arc<Notify>,
-        alive: Arc<AtomicBool>,
+        activity_timer: Arc<ActivityTimer>,
         alerts: Arc<FakeAlerts>,
         handle: JoinHandle<()>,
     }
@@ -381,38 +379,24 @@ mod tests {
     impl Timer {
         async fn start() -> Self {
             let fake = FakeClient::new();
-            let activity = Arc::new(Mutex::new(Activity::default()));
-            let notify = Arc::new(Notify::new());
-            let alive = Arc::new(AtomicBool::new(true));
+            let activity_timer = Arc::new(ActivityTimer::new());
             let alerts = Arc::new(FakeAlerts::default());
             let handle = tokio::spawn(run_timer(
                 fake.clone(),
                 "s1".to_string(),
-                activity.clone(),
-                notify.clone(),
-                alive.clone(),
+                activity_timer.clone(),
                 alerts.clone(),
             ));
             Timer {
                 fake,
-                activity,
-                notify,
-                alive,
+                activity_timer,
                 alerts,
                 handle,
             }
         }
 
         async fn input(&self) {
-            let reopened = {
-                let mut activity = self.activity.lock().unwrap();
-                let reopened = !activity.is_active(REFRESH_WINDOW);
-                activity.touch();
-                reopened
-            };
-            if reopened {
-                self.notify.notify_one();
-            }
+            self.activity_timer.touch();
             tokio::task::yield_now().await;
             tokio::task::yield_now().await;
         }
@@ -556,8 +540,7 @@ mod tests {
     async fn test_exits_when_connection_drops() {
         let timer = Timer::start().await;
         timer.wait(Duration::ZERO).await;
-        timer.alive.store(false, Ordering::Relaxed);
-        timer.notify.notify_one();
+        timer.activity_timer.shutdown();
         tokio::task::yield_now().await;
         assert!(timer.handle.is_finished());
         assert_eq!(timer.fake.reads(), 1, "only the read at connection start");
