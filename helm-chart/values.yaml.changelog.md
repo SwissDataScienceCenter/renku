@@ -9,6 +9,7 @@ Please follow this convention when adding a new row
 
 * DELETE `dataService.projectStorage`: project storage is now handled by admin users by creating storage flavors,
 storage quotas and assigning users, groups or projects to resource pools with storage quotas.
+* NEW `ui.client.robotsTxt`: custom content for `/robots.txt`. Leave empty to use the default content from the UI.
 
 ## Upgrading to Renku 2.25.0
 
