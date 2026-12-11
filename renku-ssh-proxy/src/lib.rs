@@ -1,4 +1,5 @@
 pub(crate) mod activity;
+pub(crate) mod activity_timer;
 pub mod buildinfo;
 pub(crate) mod config;
 pub(crate) mod data_services;
