@@ -85,6 +85,7 @@ struct Cli {
     #[arg(long)]
     inactivity_timeout: Option<HumanDuration>,
 
+    /// Enable/Disable the activity timer used to warn about idle sessions. Default is true.
     #[arg(long, env = "RENKU_SSH_PROXY_ENABLE_IDLE_CHECK")]
     enable_idle_check: Option<bool>,
 }

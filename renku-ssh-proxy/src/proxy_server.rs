@@ -649,6 +649,13 @@ impl Drop for ProxyHandler {
 }
 
 #[test]
+fn test_with_idle_check_false_sets_none() {
+    let mut template = test_handler().with_idle_check(false);
+    let handler = template.new_client(None);
+    assert!(handler.activity_timer.is_none())
+}
+
+#[test]
 fn test_forward_allow_host() {
     assert!(ProxyHandler::is_allowed_forward_target("localhost"));
     assert!(ProxyHandler::is_allowed_forward_target("127.0.0.1"));

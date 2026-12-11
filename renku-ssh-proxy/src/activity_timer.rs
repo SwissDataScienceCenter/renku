@@ -120,7 +120,7 @@ impl ActivityTimer {
         }
         crate::timer::spawn_timer(
             client,
-            target_host.clone(),
+            target_host,
             Arc::clone(self),
             Arc::new(ClientAlerts {
                 handle: session.handle(),
