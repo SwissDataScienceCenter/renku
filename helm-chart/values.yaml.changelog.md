@@ -5,6 +5,11 @@ For changes that require manual steps other than changing values, please check o
 Please follow this convention when adding a new row
 * `<type: NEW|EDIT|DELETE> - *<resource name>*: <details>`
 
+## Upgrading to Renku 2.26.0
+
+* DELETE `dataService.projectStorage`: project storage is now handled by admin users by creating storage flavors,
+storage quotas and assigning users, groups or projects to resource pools with storage quotas.
+
 ## Upgrading to Renku 2.25.0
 
 The legacy bitnami `postgresql` subchart is removed. Finish the migration described in
