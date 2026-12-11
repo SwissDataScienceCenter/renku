@@ -49,6 +49,7 @@ spec:
             - secretRef:
                 name: {{ template "renku.notebooks.fullname" . }}
           env:
+            {{- with include "renku.proxy.env" . }}{{ . | nindent 12 }}{{ end }}
             - name: VERSION
               value: {{ .Values.dataService.image.tag | quote }}
             - name: DB_HOST
@@ -61,7 +62,7 @@ spec:
                   name: {{ .Values.global.db.common.passwordSecretName }}
                   key: password
             - name: KEYCLOAK_URL
-              value: {{ (printf "%s://%s/auth/" (include "renku.http" .) .Values.global.renku.domain) | quote }}
+              value: {{ include "renku.keycloakUrl" . | quote }}
             - name: KEYCLOAK_TOKEN_SIGNATURE_ALGS
               value: "RS256"
             - name: KEYCLOAK_CLIENT_ID

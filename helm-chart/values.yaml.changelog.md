@@ -5,7 +5,42 @@ For changes that require manual steps other than changing values, please check o
 Please follow this convention when adding a new row
 * `<type: NEW|EDIT|DELETE> - *<resource name>*: <details>`
 
-## Upgrading to Renku 2.22.0
+## Upgrading to Renku 2.25.0
+
+The legacy bitnami `postgresql` subchart is removed. Finish the migration described in
+[Upgrading to Renku 2.23.0](#upgrading-to-renku-2230) while still on that version: this release cannot
+deploy the old instance any more. Failure to properly migrate will result in irrecoverable data loss.
+
+* DELETE `postgresql`, the whole section. The chart refuses to render while it is present.
+* DELETE `cnpg.autoMigration`. It imported from the bitnami instance which is not deployed anymore.
+
+Keycloak is now deployed as a `Keycloak` resource reconciled by the
+[Keycloak Operator](https://www.keycloak.org/operator/installation) instead of the `keycloakx`
+subchart. This will delete keycloak deployed via the subchart and may result in data loss.
+
+* DELETE `keycloakx`, the whole section. The chart refuses to render while it is present.
+* NEW `keycloak.install`, replaces `keycloakx.enabled`.
+* NEW `keycloak.extraSpec`, deep merged into the `Keycloak` resource spec.
+* NEW `keycloak.themeImage`, replaces the `theme-provider` init container that used to be spelled
+out in `keycloakx.extraInitContainers`.
+* DELETE `keycloakx.securityContext` and `keycloakx.podSecurityContext`. Keycloak now uses 
+the chart-wide `securityContext`.
+* EDIT `keycloakx.createDemoUser` and `keycloakx.initRealm` move to `keycloak.*`.
+* DELETE `keycloakx.test`, it was only read by the subchart's helm test.
+* EDIT `global.keycloak.password.value` now also drives realm provisioning on an external
+Keycloak. Set it alongside `global.keycloak.url` and the realm job creates the Renku realm and
+its clients there, on every upgrade. Leave it empty to manage the realm yourself.
+* EDIT `global.proxy` now reaches the bundled Keycloak through the `env` of the `Keycloak`
+resource instead of `keycloakx.extraEnv`. Setting `keycloak.extraSpec.env` replaces that list,
+so re-add the proxy variables there if you set it.
+
+## Upgrading to Renku 2.24.0
+
+* NEW `global.proxy` to route outgoing HTTP(S) traffic through an HTTP proxy, for clusters that can only reach the internet through one. When `global.proxy.enabled` is `true`, all Renku containers get `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` (upper and lower case), and the proxy settings are passed to the data service for user sessions. `NO_PROXY` is computed from the chart's Services; add extra entries to `global.proxy.noProxy`. Set `global.proxy.networkPolicy.cidr` if the session egress network policy blocks the proxy. While the proxy is enabled, the UI server reaches the gateway through its in-cluster Service instead of the public URL.
+* EDIT `keycloakx.extraEnv` now includes `{{- include "renku.proxy.env.keycloak" . }}`. If you override `keycloakx.extraEnv` in your values, add this line so that the bundled Keycloak uses `global.proxy`.
+
+
+## Upgrading to Renku 2.23.0
 
 > [!WARNING]
 > You MUST backup the postgres database before upgrading.
@@ -31,6 +66,7 @@ upgrading, see [the chart readme](https://github.com/SwissDataScienceCenter/renk
 If you have services that are completely unrelated to Renku which are using the Postgres database that came with Renku, and you set `cnpg.enabled` to `true`, and  you want those external services to keep using the same database, then you should know that
 the hostname of the deployed database changes from `<release>-postgresql` to
 `<release>-pg-rw`, the read-write service of the cnpg Cluster. The renku chart templates it.
+
 ## Upgrading to Renku 2.21.0
 
 * NEW `dataService.imageBuilders.insecureOutput.enabled`: it is now possible to configure registries that use e.g. self-signed certificates to push images to. **WARNING** do not use in production. This is a feature that helps for testing and development.

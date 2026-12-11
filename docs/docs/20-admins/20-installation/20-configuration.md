@@ -140,21 +140,23 @@ and/or with node autoscaling.
 These services are not developed by Renku but are used by the services we develop and maintain.
 
 ```yaml
-postgresql:
-  resources:
-    requests:
-      cpu: 3
-      memory: 6000Mi
-    limits:
-      memory: 6000Mi
-keycloakx:
-  resources:
-    limits:
-      cpu: 1000m
-      memory: 2Gi
-    requests:
-      cpu: 1000m
-      memory: 2Gi
+cnpg:
+  extraSpec:
+    resources:
+      requests:
+        cpu: 3
+        memory: 6000Mi
+      limits:
+        memory: 6000Mi
+keycloak:
+  extraSpec:
+    resources:
+      limits:
+        cpu: 1000m
+        memory: 2Gi
+      requests:
+        cpu: 1000m
+        memory: 2Gi
 redis:
   replica:
     resources:
