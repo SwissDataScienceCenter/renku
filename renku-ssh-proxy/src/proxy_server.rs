@@ -1,8 +1,15 @@
+#[cfg(test)]
+use crate::activity::REFRESH_WINDOW;
 use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(test)]
+use std::time::Duration;
 
 use crate::Settings;
-use crate::data_services::Client;
+
+use crate::activity_timer::ActivityTimer;
+use crate::data_services::{AuthResult, Client, SessionAuthorizeResponse};
+use crate::ssh_key::SessionAuthKey;
 use color_eyre::eyre::{OptionExt, Result};
 use russh::keys::ssh_key::{HashAlg, PublicKey};
 use russh::keys::{PrivateKey, PrivateKeyWithHashAlg};
@@ -14,13 +21,20 @@ use tokio::sync::mpsc;
 
 /// Creates and runs a proxy server
 pub async fn serve_proxy(settings: &Settings) -> Result<()> {
+    let token_provider = Arc::new(crate::keycloak::TokenProvider::new(
+        &settings.keycloak,
+        &settings.data_services_timeout,
+    )?);
     let client = Client::new(
         &settings.secret_service_url,
+        &settings.data_services_url,
+        token_provider,
         &settings.data_services_timeout,
     )?;
-    let mut ph = ProxyHandler::new(client)
+    let mut ph = ProxyServer::new(client)
         .with_target(settings.target.clone())
-        .with_auth_key(settings.session_auth_key.0.clone());
+        .with_auth_key(settings.session_auth_key.0.clone())
+        .with_idle_check(settings.enable_idle_check);
     let socket = TcpListener::bind(settings.listen).await?;
     let server = ph.run_on_socket(settings.ssh_server_config.clone(), &socket);
     server.await?;
@@ -33,6 +47,7 @@ pub struct Target {
     pub port: u16,
     pub user: String,
     pub expected_host_key: Option<PublicKey>,
+    pub auth_key: Option<SessionAuthKey>,
 }
 
 struct TargetHandler {
@@ -44,12 +59,14 @@ impl client::Handler for TargetHandler {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        match &self.expected_host_key {
+        use russh::keys::PublicKeyOrCertificate as K;
+        match (&self.expected_host_key, server_public_key) {
             // compare key data only: the wire key carries no comment and the pinned key may
-            Some(pk) => Ok(server_public_key.key_data() == pk.key_data()),
-            None => Ok(false),
+            (Some(pk), K::PublicKey { key, .. }) => Ok(key.key_data() == pk.key_data()),
+            // host certificates are not expected; only a pinned plain key is accepted
+            _ => Ok(false),
         }
     }
 }
@@ -78,23 +95,20 @@ pub enum SshMsg {
     Subsystem(String),
 }
 
-#[derive(Clone)]
-pub struct ProxyHandler {
+pub struct ProxyServer {
     pub target: Option<Target>,
-    upstream: Option<Arc<client::Handle<TargetHandler>>>,
-    channels: HashMap<ChannelId, mpsc::Sender<SshMsg>>,
     client: Arc<Client>,
     auth_key: Option<Arc<PrivateKey>>,
+    idle_check: bool,
 }
 
-impl ProxyHandler {
-    pub fn new(client: Client) -> Self {
-        Self {
+impl ProxyServer {
+    pub fn new(client: Client) -> ProxyServer {
+        ProxyServer {
             target: None,
-            upstream: None,
-            channels: HashMap::new(),
             client: Arc::new(client),
             auth_key: None,
+            idle_check: true,
         }
     }
 
@@ -108,10 +122,106 @@ impl ProxyHandler {
         self
     }
 
-    fn set_target_host<T: AsRef<str>>(&mut self, host: T) {
-        if let Some(t) = &mut self.target {
-            t.host = host.as_ref().to_string();
+    pub fn with_idle_check(mut self, flag: bool) -> Self {
+        self.idle_check = flag;
+        self
+    }
+}
+
+impl server::Server for ProxyServer {
+    type Handler = ProxyHandler;
+
+    fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> ProxyHandler {
+        ProxyHandler {
+            target: self.target.clone(),
+            upstream: None,
+            channels: HashMap::new(),
+            client: self.client.clone(),
+            auth_key: self.auth_key.clone(),
+            activity_timer: self.idle_check.then(|| Arc::new(ActivityTimer::new())),
+            session_name: None,
         }
+    }
+
+    fn handle_session_error(&mut self, error: <Self::Handler as russh::server::Handler>::Error) {
+        let cause = error.downcast_ref::<russh::Error>();
+        match cause {
+            Some(russh::Error::Disconnect) => log::trace!("Client disconnected: {error:#?}"),
+            Some(russh::Error::IO(io_err)) if is_benign_client_disconnect(io_err) => {
+                log::trace!("io error (connection reset): {error:#?}")
+            }
+            Some(c) => {
+                log::error!("Session error: {c:?}");
+                log::trace!("Session error structure: {error:#?}");
+            }
+            _ => {
+                log::error!("Session error: {error:?}");
+                log::trace!("Session error structure: {error:#?}");
+            }
+        };
+    }
+}
+
+#[derive(Clone)]
+pub struct ProxyHandler {
+    pub target: Option<Target>,
+    upstream: Option<Arc<client::Handle<TargetHandler>>>,
+    channels: HashMap<ChannelId, mpsc::Sender<SshMsg>>,
+    client: Arc<Client>,
+    auth_key: Option<Arc<PrivateKey>>,
+    activity_timer: Option<Arc<ActivityTimer>>,
+    session_name: Option<String>,
+}
+
+impl ProxyHandler {
+    fn set_session_name<T: AsRef<str>>(&mut self, sn: T) {
+        self.session_name = Some(sn.as_ref().to_string());
+        if let Some(t) = &mut self.target {
+            t.host = sn.as_ref().to_string();
+        }
+    }
+
+    fn start_timer(&mut self, session: &mut server::Session) {
+        let Some(session_name) = &self.session_name else {
+            return;
+        };
+        if let Some(timer) = &self.activity_timer {
+            timer.start_timer(session, session_name.clone(), self.client.clone());
+        }
+    }
+
+    fn touch(&self) {
+        if let Some(timer) = &self.activity_timer {
+            timer.touch();
+        }
+    }
+
+    fn remember_shell(&self, channel: ChannelId) {
+        if let Some(timer) = &self.activity_timer {
+            timer.remember_shell(channel);
+        }
+    }
+
+    fn forget_shell(&self, channel: ChannelId) {
+        if let Some(timer) = &self.activity_timer {
+            timer.forget_shell(channel);
+        }
+    }
+
+    fn set_target_data(&mut self, data: &SessionAuthorizeResponse) -> Result<()> {
+        log::debug!("Setting target host from response: {:?}", data);
+        if let Some(t) = &mut self.target {
+            t.host = data.target_host.clone();
+            t.port = data.target_port;
+            t.user = data.target_user.clone();
+            if let Some(k) = &data.auth_key_priv {
+                t.auth_key = Some(k.load_as_secret_key()?);
+            }
+            if let Some(k) = &data.host_key_pub {
+                t.expected_host_key = Some(k.load_as_public_key()?);
+            }
+        }
+        Ok(())
     }
 
     async fn connect_target(&mut self) -> Result<Arc<client::Handle<TargetHandler>>> {
@@ -132,10 +242,17 @@ impl ProxyHandler {
             },
         )
         .await?;
-        let auth_key = self
-            .auth_key
-            .clone()
-            .ok_or_eyre("no session auth key configured")?;
+        log::debug!(
+            "Connected to target {}. Continue with authentication",
+            target.host
+        );
+        let auth_key = match target.auth_key {
+            Some(pk) => pk.0,
+            None => self
+                .auth_key
+                .clone()
+                .ok_or_eyre("no session auth key configured")?,
+        };
         let hash_alg = handle.best_supported_rsa_hash().await?.flatten();
         let auth = handle
             .authenticate_publickey(&target.user, PrivateKeyWithHashAlg::new(auth_key, hash_alg))
@@ -172,20 +289,31 @@ impl ProxyHandler {
 impl server::Handler for ProxyHandler {
     type Error = color_eyre::eyre::Error;
 
-    async fn auth_publickey(&mut self, user: &str, public_key: &PublicKey) -> Result<server::Auth> {
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        verified: server::VerifiedPublicKey<'_>,
+    ) -> Result<server::Auth> {
+        let public_key = verified.public_key;
         if self.target.is_none() || user.trim().is_empty() {
             log::warn!("No target host set!");
             return Ok(server::Auth::reject());
         }
-        // The username is the session hostname
-        log::debug!("Setting target host to {user}");
-        self.set_target_host(user);
+        // The username is the session name
+        log::debug!("Setting session name to {user}");
+        self.set_session_name(user);
         match self.client.authorize_session(public_key, user).await {
-            Ok(true) => {
+            Ok(AuthResult {
+                success: true,
+                target_data,
+            }) => {
                 log::info!("Auth successful");
+                if let Some(target) = &target_data {
+                    self.set_target_data(target)?;
+                }
                 Ok(server::Auth::Accept)
             }
-            Ok(false) => {
+            Ok(AuthResult { success: false, .. }) => {
                 log::warn!(
                     "Auth failed for {}",
                     public_key.fingerprint(HashAlg::Sha256)
@@ -205,6 +333,7 @@ impl server::Handler for ProxyHandler {
         reply: server::ChannelOpenHandle,
         session: &mut server::Session,
     ) -> Result<()> {
+        self.start_timer(session);
         log::debug!("Entering channel_open_session");
         let client_id = channel.id();
         let upstream = self.connect_target().await?;
@@ -230,7 +359,11 @@ impl server::Handler for ProxyHandler {
         data: &[u8],
         _session: &mut server::Session,
     ) -> Result<()> {
-        log::debug!("Sending data...");
+        let reply = crate::activity::is_terminal_reply(data);
+        if !reply {
+            self.touch();
+        }
+        log::debug!("Sending data... {} bytes, reply={}", data.len(), reply);
         self.forward(&channel, SshMsg::Data(data.to_vec())).await
     }
 
@@ -239,7 +372,9 @@ impl server::Handler for ProxyHandler {
         channel: ChannelId,
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
+        self.touch();
         log::debug!("Requesting shell...");
+        self.remember_shell(channel);
         let _ = self.forward(&channel, SshMsg::Shell).await;
         session.channel_success(channel)?;
         Ok(())
@@ -251,6 +386,7 @@ impl server::Handler for ProxyHandler {
         _session: &mut server::Session,
     ) -> Result<()> {
         log::debug!("Sending eof...");
+        self.forget_shell(channel);
         self.forward(&channel, SshMsg::Eof).await
     }
 
@@ -261,6 +397,7 @@ impl server::Handler for ProxyHandler {
     ) -> Result<()> {
         log::debug!("Remove channel {} on channel_close...", channel);
         self.channels.remove(&channel);
+        self.forget_shell(channel);
         Ok(())
     }
 
@@ -297,7 +434,9 @@ impl server::Handler for ProxyHandler {
         modes: &[(russh::Pty, u32)],
         _session: &mut server::Session,
     ) -> Result<()> {
+        self.touch();
         log::debug!("Sending pty request...");
+        self.remember_shell(channel);
         self.forward(
             &channel,
             SshMsg::Pty {
@@ -359,6 +498,7 @@ impl server::Handler for ProxyHandler {
         reply: server::ChannelOpenHandle,
         session: &mut server::Session,
     ) -> Result<()> {
+        self.start_timer(session);
         if ProxyHandler::is_allowed_forward_target(host_to_connect) {
             let client_id = channel.id();
             log::debug!(
@@ -414,6 +554,15 @@ impl server::Handler for ProxyHandler {
         }
         Ok(())
     }
+}
+
+/// IO errors that indicate the client went away without a clean shutdown and
+/// are not worth an error log. Add new such kinds here as they are found.
+fn is_benign_client_disconnect(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof
+    )
 }
 
 /// Forwards ssh messages received from the channel to the client handler.
@@ -492,26 +641,21 @@ async fn proxy_channel(
     }
 }
 
-impl server::Server for ProxyHandler {
-    type Handler = Self;
-    fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
-        self.clone()
-    }
-    fn handle_session_error(&mut self, error: <Self::Handler as russh::server::Handler>::Error) {
-        let cause = error.downcast_ref::<russh::Error>();
-        if let Some(russh::Error::Disconnect) = cause {
-            log::debug!("Client disconnected: {error:#?}");
-        } else {
-            log::error!("Session error: {error:#?}");
+impl Drop for ProxyHandler {
+    fn drop(&mut self) {
+        log::trace!("Closing client. Clear all channels");
+        if let Some(timer) = &self.activity_timer {
+            timer.shutdown();
         }
+        self.channels.clear();
     }
 }
 
-impl Drop for ProxyHandler {
-    fn drop(&mut self) {
-        log::debug!("Closing client. Clear all channels");
-        self.channels.clear();
-    }
+#[test]
+fn test_with_idle_check_false_sets_none() {
+    let mut template = test_handler().with_idle_check(false);
+    let handler = template.new_client(None);
+    assert!(handler.activity_timer.is_none())
 }
 
 #[test]
@@ -545,8 +689,8 @@ async fn test_check_server_key_pins_expected_and_rejects_other() {
     let mut handler = TargetHandler {
         expected_host_key: Some(pinned),
     };
-    assert!(handler.check_server_key(&presented).await.unwrap());
-    assert!(!handler.check_server_key(&other).await.unwrap());
+    assert!(handler.check_server_key(&presented.into()).await.unwrap());
+    assert!(!handler.check_server_key(&other.into()).await.unwrap());
 }
 
 #[tokio::test]
@@ -560,5 +704,106 @@ async fn test_check_server_key_fails_closed_without_pin() {
     let mut handler = TargetHandler {
         expected_host_key: None,
     };
-    assert!(!handler.check_server_key(&key).await.unwrap());
+    assert!(!handler.check_server_key(&key.into()).await.unwrap());
+}
+
+#[cfg(test)]
+fn test_handler() -> ProxyServer {
+    let provider = Arc::new(
+        crate::keycloak::TokenProvider::new(
+            &crate::keycloak::KeycloakSettings {
+                url: "http://127.0.0.1:1/auth/".to_string(),
+                realm: "test".to_string(),
+                client_id: "ssh-proxy".to_string(),
+                client_secret: "s".to_string(),
+            },
+            &Duration::from_secs(1),
+        )
+        .unwrap(),
+    );
+    let client = Client::new(
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:1",
+        provider,
+        &Duration::from_secs(1),
+    )
+    .unwrap();
+    ProxyServer::new(client)
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_touch_signals_only_after_the_window() {
+    let mut template = test_handler();
+    let handler = template.new_client(None);
+    let timer = handler.activity_timer.as_ref().unwrap();
+
+    assert!(!timer.is_active(REFRESH_WINDOW), "no input yet");
+
+    timer.touch();
+    assert!(timer.is_active(REFRESH_WINDOW));
+    tokio::time::timeout(Duration::from_millis(50), timer.notified())
+        .await
+        .expect("opening the window signals");
+    timer.touch();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), timer.notified())
+            .await
+            .is_err(),
+        "input inside the window does not signal"
+    );
+    tokio::time::advance(REFRESH_WINDOW).await;
+    assert!(!timer.is_active(REFRESH_WINDOW));
+
+    timer.touch();
+    tokio::time::timeout(Duration::from_millis(50), timer.notified())
+        .await
+        .expect("input after the window signals again");
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_connections_do_not_share_activity() {
+    let mut template = test_handler();
+    let first = template.new_client(None);
+    let first_timer = first.activity_timer.as_ref().unwrap();
+    let second = template.new_client(None);
+    let second_timer = second.activity_timer.as_ref().unwrap();
+    assert!(!Arc::ptr_eq(first_timer, second_timer));
+
+    assert!(!first_timer.is_active(REFRESH_WINDOW));
+    assert!(!second_timer.is_active(REFRESH_WINDOW));
+
+    first_timer.touch();
+    tokio::time::timeout(Duration::from_millis(50), first_timer.notified())
+        .await
+        .expect("the first connection signals");
+    assert!(
+        first_timer.is_active(REFRESH_WINDOW),
+        "the first connection has its own window"
+    );
+    assert!(
+        !second_timer.is_active(REFRESH_WINDOW),
+        "the second connection starts closed"
+    );
+    second_timer.touch();
+    tokio::time::timeout(Duration::from_millis(50), second_timer.notified())
+        .await
+        .expect("the second connection starts its own window");
+
+    drop(first);
+    assert!(
+        second_timer.is_alive(),
+        "closing one connection must not mark another dead"
+    );
+}
+
+#[tokio::test]
+async fn test_drop_marks_the_connection_dead() {
+    let mut template = test_handler();
+    let handler = template.new_client(None);
+    let timer = Arc::clone(handler.activity_timer.as_ref().unwrap());
+    drop(handler);
+    assert!(!timer.is_alive());
+    tokio::time::timeout(Duration::from_millis(100), timer.notified())
+        .await
+        .expect("drop wakes the refresh task");
 }

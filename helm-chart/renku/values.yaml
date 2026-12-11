@@ -229,8 +229,12 @@ networkPolicies:
   ## List of namespaces that should be allowed all ingress to all services
   allowAllIngressFromNamespaces: []
   sshProxy:
-    ## Egress rules for the SSH proxy. The proxy additionally reaches data-services
-    ## and sessions (same namespace) via rules hardcoded in the chart.
+    ## Egress rules for the SSH proxy. The default allows DNS and traffic leaving the
+    ## cluster, which is needed to forward connections to the SSH proxies of remote
+    ## clusters, while blocking access to private IP ranges. If a remote cluster's SSH
+    ## proxy is reachable only on a private address, add a rule for it here.
+    ## The proxy additionally reaches Keycloak, data-services , secrets-storage and
+    ## sessions (same namespace) via rules hardcoded in the chart.
     egress:
       - to:
           # DNS resolution
@@ -245,6 +249,25 @@ networkPolicies:
             protocol: UDP
           - port: 53
             protocol: TCP
+      - to:
+          # Allow access to anything outside the cluster: the public Keycloak URL resolves
+          # to the ingress controller and hairpins back in. Link-local is excluded because
+          # this pod is internet-facing and must not reach cloud metadata.
+          - ipBlock:
+              cidr: 0.0.0.0/0
+              except:
+                - 10.0.0.0/8
+                - 172.16.0.0/12
+                - 192.168.0.0/16
+                - 169.254.0.0/16
+      ## Depending on the ingress controller you may need the hairpin rule below, as the
+      ## sessions egress documents. Example for ingress nginx:
+      # - to:
+      #     - namespaceSelector:
+      #         matchLabels:
+      #           kubernetes.io/metadata.name: ingress-nginx
+      ## An external Keycloak on a private address needs its own egress entry, because
+      ## the private ranges are excluded above.
   sessions:
     egress:
       # NOTE: These prevent user sessions from accessing other services running in your cluster.
@@ -1343,6 +1366,14 @@ sshProxy:
   ##    Someone could be eavesdropping on you right now (man-in-the-middle attack)!
   ##    It is also possible that a host key has just been changed.
   openSshHostKey:
+  keycloak:
+    ## Keycloak URL for the proxy. Empty uses the public URL.
+    ## Set it only when the cluster cannot reach the public URL, for example
+    ## when it cannot hairpin to its own ingress.
+    url:
+    ## With an external Keycloak (keycloakx.enabled=false) the init-realm job does
+    ## not run: create the "ssh-proxy" client and its realm role by hand.
+    clientSecret:
   ## The domain where the the SSH server will run.
   domain: ssh.example.local
   sentry:

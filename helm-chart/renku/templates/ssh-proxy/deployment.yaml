@@ -28,6 +28,9 @@ spec:
         app: renku-ssh-proxy
         release: {{ .Release.Name }}
         renku.io/secrets-storage-access: "true"
+        # Stable label the renku-remote chart's network policy selects on when the main
+        # and remote proxies run in the same cluster. Not part of the selector on purpose.
+        renku.io/ssh-proxy: main
         app.kubernetes.io/name: renku-ssh-proxy
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/managed-by: {{ .Release.Service }}
@@ -81,7 +84,23 @@ spec:
               value: {{ .Values.sshProxy.sentry.sampleRate | quote }}
             - name: RENKU_SSH_PROXY_SECRET_SERVICE_URL
               value: {{ printf "http://%s-secrets-storage/api/secrets" (include "renku.fullname" .) | quote }}
+            - name: RENKU_SSH_PROXY_DATA_SERVICES_URL
+              value: {{ printf "http://%s-data-service/api/data" (include "renku.fullname" .) | quote }}
+            - name: RENKU_SSH_PROXY_KEYCLOAK_URL
+              value: {{ .Values.sshProxy.keycloak.url | default (include "renku.keycloakUrl" .) | quote }}
+            - name: RENKU_SSH_PROXY_KEYCLOAK_REALM
+              value: {{ include "renku.keycloak.realm" . | quote }}
+            - name: RENKU_SSH_PROXY_KEYCLOAK_CLIENT_ID
+              value: "ssh-proxy"
+            - name: RENKU_SSH_PROXY_KEYCLOAK_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ cat (include "renku.fullname" .) "-ssh-proxy-keycloak" | nospace }}
+                  key: sshProxyClientSecret
           volumeMounts:
+            - mountPath: "/secrets/renku-ssh-identities"
+              name: renku-ssh-identities
+              readOnly: true
             - mountPath: "/secrets/openSshHostKey"
               name: open-ssh-host-key
               readOnly: true
@@ -135,6 +154,9 @@ spec:
         {{ toYaml . | nindent 8 }}
     {{- end }}
       volumes:
+        - name: renku-ssh-identities
+          secret:
+            secretName: renku-ssh-identities
         - name: open-ssh-host-key
           secret:
             secretName: {{ template "renku.fullname" . }}-ssh-proxy
