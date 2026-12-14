@@ -133,6 +133,7 @@ describe("Slow Session Secrets", () => {
       .click();
 
     // Verify the session secrets modal appears
+    cy.getDataCy("prerequisites-wizard").should("be.visible");
     cy.getDataCy("session-secrets-modal").should("be.visible");
 
     // Provide the secret value
@@ -141,6 +142,10 @@ describe("Slow Session Secrets", () => {
       cy.getDataCy("session-secrets-unready-new-value-input").type(secretValue);
       cy.getDataCy("session-secrets-unready-save-button").click();
     });
+    cy.getDataCy("prerequisites-wizard-submit")
+      .should("contain", "Launch session")
+      .should("not.contain", "Skip")
+      .click();
 
     // Verify the session starts
     cy.get("[data-cy=session-status-starting]", {
@@ -253,10 +258,11 @@ describe("Slow Session Secrets", () => {
       .click();
 
     // Verify the session secrets modal appears
-    cy.getDataCy("session-secrets-modal").should("be.visible");
-    cy.getDataCy("session-secrets-modal")
+    cy.getDataCy("prerequisites-wizard").should("be.visible");
+    cy.getDataCy("prerequisites-wizard-step-content")
       .contains("Session secrets")
       .should("be.visible");
+    cy.getDataCy("session-secrets-modal").should("be.visible");
 
     // Verify the missing secret is shown
     cy.getDataCy("session-secrets-unready-item")
@@ -267,7 +273,7 @@ describe("Slow Session Secrets", () => {
       .should("be.visible");
 
     // Click Cancel to abort the launch
-    cy.getDataCy("session-secrets-modal-cancel-button").click();
+    cy.getDataCy("prerequisites-wizard-cancel").click();
 
     // Verify we're back to the project page
     cy.getDataCy("project-name").should("be.visible");

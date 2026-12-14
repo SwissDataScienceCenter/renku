@@ -88,6 +88,7 @@ describe("Session Launchers", () => {
     cy.getDataCy("launcher-name-input")
       .should("be.empty")
       .type(sessionLauncherName);
+    cy.getDataCy("launcher-disk-storage-input").should("be.empty");
     cy.getDataCy("add-launcher-button").click();
     cy.getDataCy("session-launcher-creation-success").should("be.visible");
     cy.getDataCy("close-cancel-button").click();
@@ -153,6 +154,7 @@ describe("Session Launchers", () => {
     cy.getDataCy("launcher-name-input")
       .should("be.empty")
       .type(sessionLauncherName);
+    cy.getDataCy("launcher-disk-storage-input").should("be.empty");
     cy.getDataCy("add-launcher-button").click();
     cy.getDataCy("session-launcher-creation-success").should("be.visible");
     cy.getDataCy("close-cancel-button").click();
