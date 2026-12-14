@@ -258,9 +258,11 @@ networkPolicies:
                 - 172.16.0.0/12
                 - 192.168.0.0/16
                 - 169.254.0.0/16
-      ## With an external Keycloak the proxy gets its token from the public URL. In many clusters that URL
-      ## hairpins back to the ingress controller's private pod IP, which the rule above
-      ## blocks. Allow the ingress controller, example for ingress nginx on AKS:
+      ## Only needed when `keycloak.install` is false but that Keycloak is running inside the
+      ## the same cluster as the main deployment: the ssh proxy calls the KC public URL, which hairpins back to
+      ## the ingress controller's private pod IP that the rule above blocks. A Keycloak outside
+      ## this cluster needs additional policies.
+      ## The example below allow the ingress controller, for ingress nginx on AKS:
       # - to:
       #     - namespaceSelector:
       #         matchLabels:
