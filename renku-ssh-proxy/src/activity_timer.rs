@@ -1,5 +1,3 @@
-use crate::activity::Activity;
-use crate::activity::REFRESH_WINDOW;
 use crate::data_services::Client;
 use russh::ChannelId;
 use russh::server;
@@ -9,12 +7,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 #[cfg(test)]
 use tokio::sync::futures::Notified;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug)]
 pub struct ActivityTimer {
-    pub activity: Mutex<Activity>,
-    pub activity_notify: Notify,
-    pub alive: AtomicBool,
+    /// Signalled on every client input; the timer decides when to report it.
+    activity_notify: Arc<Notify>,
+    /// Cancelled when the SSH connection closes, which stops the timer.
+    connection: CancellationToken,
     pub timer_started: AtomicBool,
     shell_channels: Mutex<Vec<ChannelId>>,
 }
@@ -58,17 +58,15 @@ impl crate::timer::SessionAlerts for ClientAlerts {
 impl ActivityTimer {
     pub fn new() -> Self {
         Self {
-            activity: Mutex::new(Activity::default()),
-            activity_notify: Notify::new(),
-            alive: AtomicBool::new(true),
+            activity_notify: Arc::new(Notify::new()),
+            connection: CancellationToken::new(),
             timer_started: AtomicBool::new(false),
             shell_channels: Mutex::new(Vec::new()),
         }
     }
 
     pub(crate) fn shutdown(&self) {
-        self.alive.store(false, Ordering::Relaxed);
-        self.activity_notify.notify_one();
+        self.connection.cancel();
     }
 
     pub(crate) fn shell_channel_ids(&self) -> Vec<ChannelId> {
@@ -96,15 +94,7 @@ impl ActivityTimer {
     }
 
     pub(crate) fn touch(&self) {
-        // A poison means a panic unwound through this per-connection lock, which nothing
-        // guarded here can cause: a poison is a bug, so fail loudly rather than hide it.
-        let mut activity = self.activity.lock().expect("activity mutex poisoned");
-        let reopened = !activity.is_active(REFRESH_WINDOW);
-        activity.touch();
-        drop(activity);
-        if reopened {
-            self.activity_notify.notify_one();
-        }
+        self.activity_notify.notify_one();
     }
 
     /// A tunnel-only connection (`ssh -N -L`) never opens a session channel, so a timer started
@@ -121,7 +111,8 @@ impl ActivityTimer {
         crate::timer::spawn_timer(
             client,
             target_host,
-            Arc::clone(self),
+            Arc::clone(&self.activity_notify),
+            self.connection.clone(),
             Arc::new(ClientAlerts {
                 handle: session.handle(),
                 timer: Arc::clone(self),
@@ -130,16 +121,8 @@ impl ActivityTimer {
     }
 
     #[cfg(test)]
-    pub(crate) fn is_active(&self, window: std::time::Duration) -> bool {
-        self.activity
-            .lock()
-            .expect("activity mutex poisoned")
-            .is_active(window)
-    }
-
-    #[cfg(test)]
     pub(crate) fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Relaxed)
+        !self.connection.is_cancelled()
     }
 
     #[cfg(test)]
