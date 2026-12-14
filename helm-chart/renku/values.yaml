@@ -560,7 +560,7 @@ ui:
     replicaCount: 1
     image:
       repository: renku/renku-ui
-      tag: "4.39.0"
+      tag: "4.40.0"
       pullPolicy: IfNotPresent
       ## Optionally specify an array of imagePullSecrets.
       ## Secrets must be manually created in the namespace.
@@ -655,6 +655,8 @@ ui:
           contentClasses: text-white small
           buttonClasses: btn btn-sm btn-light me-2
           buttonWrapperClasses: mt-2
+    ## Custom content for /robots.txt. Leave empty to use the default content from the UI.
+    robotsTxt: ""
     ## If you maintain a statuspage.io page for the status of your RenkuLab instance, put the id for it here.
     statuspage:
       id: ""
@@ -759,7 +761,7 @@ ui:
     keepCookies: []
     image:
       repository: renku/renku-ui-server
-      tag: "4.39.0"
+      tag: "4.40.0"
       pullPolicy: IfNotPresent
     imagePullSecrets: []
     nameOverride: ""

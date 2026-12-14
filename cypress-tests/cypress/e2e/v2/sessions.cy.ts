@@ -73,18 +73,23 @@ describe("Session tests with an existing session launcher", () => {
       .find("[data-cy=button-with-menu-dropdown]")
       .click();
 
-    // Click "Force launch" option for that session launcher
+    // Click the launch button for that session launcher
     cy.getDataCy("sessions-box")
       .contains("[data-cy=session-launcher-item]", sessionLauncherName)
       .find("[data-cy=start-session-button]")
       .should("be.visible")
       .click();
 
-    // Verify error dialog appears
-    cy.getDataCy("session-image-not-accessible-header").should("be.visible");
+    // Verify the launch wizard is shown with the image step needing attention
+    // (the image is no longer reported in a standalone modal)
+    cy.getDataCy("prerequisites-wizard").should("be.visible");
+    cy.getDataCy("session-image-warning").should(
+      "contain.text",
+      "1 environment image",
+    );
 
-    // Click Cancel button to close the dialog
-    cy.getDataCy("session-image-not-accessible-cancel-button").click();
+    // Click Cancel button to leave the wizard without launching
+    cy.getDataCy("prerequisites-wizard-cancel").click();
 
     // Verify we're back to the project page
     cy.getDataCy("project-name").contains(projectName).should("be.visible");
