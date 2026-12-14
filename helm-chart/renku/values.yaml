@@ -622,6 +622,8 @@ ui:
           contentClasses: text-white small
           buttonClasses: btn btn-sm btn-light me-2
           buttonWrapperClasses: mt-2
+    ## Custom content for /robots.txt. Leave empty to use the default content from the UI.
+    robotsTxt: ""
     ## If you maintain a statuspage.io page for the status of your RenkuLab instance, put the id for it here.
     statuspage:
       id: ""
