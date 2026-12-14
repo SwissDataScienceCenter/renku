@@ -119,7 +119,7 @@ above.
 
 Close the SSH connection or the VS Code window. Then **pause or shut down the
 session in RenkuLab** so it doesn't keep using resources. You can do it through
-the [Renku CLI](../../../cli/cli-reference) with the following command:
+the [Renku CLI](/docs/users/cli/cli-reference/) with the following command:
 
 ```bash
 rnk session stop <session-id>
