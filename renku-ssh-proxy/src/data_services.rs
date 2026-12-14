@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub struct Client {
-    secret_storage_service_url: Url,
     data_services_url: Url,
     client: reqwest::Client,
     token_provider: Arc<TokenProvider>,
@@ -28,6 +27,25 @@ pub struct SessionDeadline {
 pub enum SessionError {
     SessionGone,
     Failed(color_eyre::Report),
+}
+
+impl std::fmt::Display for SessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SessionError::SessionGone => write!(f, "session is gone"),
+            SessionError::Failed(report) => write!(f, "{report}"),
+        }
+    }
+}
+
+/// Lets `?` lift a `SessionError` into a `color_eyre::Report`.
+impl std::error::Error for SessionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            SessionError::SessionGone => None,
+            SessionError::Failed(report) => report.source(),
+        }
+    }
 }
 
 pub type SessionResult<T> = std::result::Result<T, SessionError>;
@@ -110,16 +128,13 @@ pub struct AuthResult {
 
 impl Client {
     pub fn new(
-        secret_storage_service_url: &str,
         data_services_url: &str,
         token_provider: Arc<TokenProvider>,
         timeout: &Duration,
     ) -> Result<Client> {
-        let secret_storage_service_url = Url::parse(secret_storage_service_url)?;
         let data_services_url = Url::parse(data_services_url)?;
         let client = reqwest::Client::builder().timeout(*timeout).build()?;
         Ok(Client {
-            secret_storage_service_url,
             data_services_url,
             client,
             token_provider,
@@ -128,8 +143,8 @@ impl Client {
 
     fn make_authorize_url(&self, session_name: &str) -> Result<Url> {
         extend_url(
-            &self.secret_storage_service_url,
-            &["internal", "sessions", session_name, "authorize"],
+            &self.data_services_url,
+            &["sessions", session_name, "authorize"],
         )
     }
 
@@ -148,7 +163,15 @@ impl Client {
         let payload = SessionAuthorizeRequest {
             public_key: openssh_key,
         };
-        let resp = self.client.post(url).json(&payload).send().await?;
+        let resp = self
+            .with_token(|token| {
+                self.client
+                    .post(url.clone())
+                    .bearer_auth(token)
+                    .json(&payload)
+            })
+            .await?;
+
         let success = resp.status().is_success();
         let mut target_data: Option<SessionAuthorizeResponse> = None;
         if success {
@@ -161,7 +184,7 @@ impl Client {
             log::debug!("Failed to authorize public key: {}", payload.public_key);
             log::info!(
                 "Call to {:?} denied access to session {session_name}: {}",
-                self.secret_storage_service_url,
+                url,
                 resp.status()
             );
         }
@@ -318,11 +341,11 @@ mod tests {
             client_secret: empty.clone(),
         };
         let tp = TokenProvider::new(&kss, &Duration::ZERO).unwrap();
-        let client = Client::new(base, base, Arc::new(tp), &Duration::ZERO).unwrap();
+        let client = Client::new(base, Arc::new(tp), &Duration::ZERO).unwrap();
         let authorize_url = client.make_authorize_url("session-1").unwrap();
         assert_eq!(
             authorize_url,
-            Url::parse("http://ds/api/data/internal/sessions/session-1/authorize").unwrap()
+            Url::parse("http://ds/api/data/sessions/session-1/authorize").unwrap()
         );
 
         let interaction_url = client.make_interaction_url("session-1").unwrap();
@@ -379,7 +402,6 @@ mod tests {
             .unwrap(),
         );
         Client::new(
-            "http://127.0.0.1:1",
             &format!("{}/api/data", ds.uri()),
             provider,
             &Duration::from_secs(5),
