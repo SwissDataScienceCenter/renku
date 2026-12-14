@@ -1,9 +1,9 @@
-{{- if .Values.keycloakx.enabled }}
+{{- if .Values.keycloak.install }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: ingress-to-keycloakx
+  name: ingress-to-keycloak
   labels:
     {{- include "netpol.labels" . | nindent 4 }}
 spec:
@@ -11,8 +11,8 @@ spec:
     - Ingress
   podSelector:
     matchLabels:
-      app.kubernetes.io/name: keycloakx
-      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/name: keycloak
+      app.kubernetes.io/instance: {{ .Release.Name }}-keycloak
   ingress:
     - from:
         - podSelector:
@@ -21,14 +21,12 @@ spec:
               {{- include "netpol.commonSelectors" . | nindent 14 }}
       ports:
         - protocol: TCP
-          port: http
-        - protocol: TCP
-          port: https
+          port: 8080
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: egress-to-keycloakx
+  name: egress-to-keycloak
   labels:
     {{- include "netpol.labels" . | nindent 4 }}
 spec:
@@ -42,11 +40,9 @@ spec:
     - to:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/name: keycloakx
-              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/name: keycloak
+              app.kubernetes.io/instance: {{ .Release.Name }}-keycloak
       ports:
         - protocol: TCP
-          port: http
-        - protocol: TCP
-          port: https
+          port: 8080
 {{- end }}

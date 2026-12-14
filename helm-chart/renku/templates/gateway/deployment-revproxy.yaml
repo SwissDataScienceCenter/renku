@@ -23,7 +23,7 @@ spec:
         renku.io/ingress-access: "true"
         renku.io/data-service-access: "true"
         renku.io/uiserver-access: "true"
-        {{- if .Values.keycloakx.enabled}}
+        {{- if .Values.keycloak.install }}
         renku.io/keycloak-access: "true"
         {{- end }}
         {{- if .Values.redis.install }}

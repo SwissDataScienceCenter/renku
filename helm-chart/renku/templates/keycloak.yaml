@@ -51,6 +51,8 @@ unsupported:
   podTemplate:
     metadata:
       labels:
+        app.kubernetes.io/name: keycloak
+        app.kubernetes.io/part-of: renku
         renku.io/database-access: "true"
         renku.io/ingress-access: "true"
         renku.io/keycloak-access: "true"

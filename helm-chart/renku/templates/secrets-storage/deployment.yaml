@@ -22,7 +22,7 @@ spec:
         {{- include "secretsstorage.labels" . | nindent 8 }}
         renku.io/kubeapi-access: "true"
         renku.io/database-access: "true"
-        {{- if .Values.keycloakx.enabled}}
+        {{- if .Values.keycloak.install }}
         renku.io/keycloak-access: "true"
         {{- end }}
         chart: {{ template "renku.chart" . }}

@@ -25,7 +25,7 @@ spec:
         renku.io/database-access: "true"
         renku.io/authz-access: "true"
         renku.io/secrets-storage-access: "true"
-        {{- if .Values.keycloakx.enabled}}
+        {{- if .Values.keycloak.install }}
         renku.io/keycloak-access: "true"
         {{- end }}
         {{- if .Values.solr.enabled }}

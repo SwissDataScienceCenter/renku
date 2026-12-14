@@ -22,7 +22,7 @@ spec:
         {{- include "ui-server.labels" . | nindent 8 }}
         renku.io/ingress-access: "true"
         renku.io/gateway-access: "true"
-        {{- if .Values.keycloakx.enabled}}
+        {{- if .Values.keycloak.install }}
         renku.io/keycloak-access: "true"
         {{- end }}
         {{- if .Values.redis.install }}

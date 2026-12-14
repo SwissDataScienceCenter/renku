@@ -17,7 +17,7 @@ spec:
         - podSelector:
             matchLabels:
               renku.io/database-access: "true"
-              {{- include "netpol.commonSelectors" . | nindent 14 }}
+              app.kubernetes.io/part-of: renku
       ports:
         - protocol: TCP
           port: 5432
@@ -37,7 +37,7 @@ spec:
   podSelector:
     matchLabels:
       renku.io/database-access: "true"
-      {{- include "netpol.commonSelectors" . | nindent 6 }}
+      app.kubernetes.io/part-of: renku
   egress:
     - to:
         - podSelector:
