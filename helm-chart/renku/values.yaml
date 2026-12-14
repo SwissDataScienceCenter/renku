@@ -316,6 +316,11 @@ networkPolicies:
                 - 10.0.0.0/8
                 - 172.16.0.0/12
                 - 192.168.0.0/16
+                # Link-local: blocks the cloud metadata service (169.254.169.254), an endpoint on every
+                # cloud VM that describes the node and can hand out its cloud credentials.
+                # With NodeLocal DNSCache, add a DNS rule for 169.254.20.10/32.
+                # NodeLocal DNSCache runs a DNS cache on each node that pods query instead of kube-dns.
+                - 169.254.0.0/16
       ## Depending on the ingress controller in your cluster you will need an
       ## additional network policy like the one below. The example below is for ingress nginx.
       ## This resolves issues with hairpinning where a session pod is accessing

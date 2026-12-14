@@ -5,6 +5,12 @@ For changes that require manual steps other than changing values, please check o
 Please follow this convention when adding a new row
 * `<type: NEW|EDIT|DELETE> - *<resource name>*: <details>`
 
+## Upgrading to Renku 2.27.0
+
+* EDIT `networkPolicies.sessions.egress` and `networkPolicies.sshProxy.egress`: the defaults now also exclude
+`169.254.0.0/16` (cloud metadata). Clusters using NodeLocal DNSCache need an extra DNS rule for `169.254.20.10/32`.
+Deployments that override these lists are not affected.
+
 ## Upgrading to Renku 2.26.0
 
 * DELETE `dataService.projectStorage`: project storage is now handled by admin users by creating storage flavors,

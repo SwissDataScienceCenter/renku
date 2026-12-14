@@ -67,6 +67,8 @@ networkPolicies:
                 - 10.0.0.0/8
                 - 172.16.0.0/12
                 - 192.168.0.0/16
+                # Link-local: this pod is internet-facing and must not reach cloud metadata.
+                - 169.254.0.0/16
       # # If this remote cluster is the same cluster as the main Renku deployment, you will
       # # need an additional network policy like the one below, depending on the ingress
       # # controller in your cluster. The example below is for ingress nginx.
@@ -107,6 +109,11 @@ networkPolicies:
                 - 10.0.0.0/8
                 - 172.16.0.0/12
                 - 192.168.0.0/16
+                # Link-local: blocks the cloud metadata service (169.254.169.254), an endpoint on every
+                # cloud VM that describes the node and can hand out its cloud credentials.
+                # With NodeLocal DNSCache, add a DNS rule for 169.254.20.10/32.
+                # NodeLocal DNSCache runs a DNS cache on each node that pods query instead of kube-dns.
+                - 169.254.0.0/16
 
 ## Values for the amalthea-sessions sub-chart (the session operator). Required.
 ## The chart version (see Chart.yaml) must be identical to the one used by the main Renku deployment.
