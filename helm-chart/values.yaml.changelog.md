@@ -10,6 +10,12 @@ Please follow this convention when adding a new row
 * DELETE `dataService.projectStorage`: project storage is now handled by admin users by creating storage flavors,
 storage quotas and assigning users, groups or projects to resource pools with storage quotas.
 * NEW `ui.client.robotsTxt`: custom content for `/robots.txt`. Leave empty to use the default content from the UI.
+* EDIT `networkPolicies.sshProxy.egress`: the chart only adds egress to data-services, sessions and, when
+`keycloak.install` is true, the bundled Keycloak. Egress to the ingress controller (Keycloak hairpin with an external
+Keycloak), a Keycloak set in `sshProxy.keycloak.url` or remote SSH proxies in the same cluster must be added here,
+see the examples in `values.yaml`.
+* EDIT `sshProxy.keycloak.url`: when empty and `keycloak.install` is true, the SSH proxy now uses the bundled
+Keycloak's internal service instead of the public URL.
 
 ## Upgrading to Renku 2.25.0
 

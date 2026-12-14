@@ -27,7 +27,6 @@ spec:
       labels:
         app: renku-ssh-proxy
         release: {{ .Release.Name }}
-        renku.io/secrets-storage-access: "true"
         # Stable label the renku-remote chart's network policy selects on when the main
         # and remote proxies run in the same cluster. Not part of the selector on purpose.
         renku.io/ssh-proxy: main
@@ -85,7 +84,7 @@ spec:
             - name: RENKU_SSH_PROXY_DATA_SERVICES_URL
               value: {{ printf "http://%s-data-service/api/data" (include "renku.fullname" .) | quote }}
             - name: RENKU_SSH_PROXY_KEYCLOAK_URL
-              value: {{ .Values.sshProxy.keycloak.url | default (include "renku.keycloakUrl" .) | quote }}
+              value: {{ .Values.sshProxy.keycloak.url | default (ternary (include "renku.keycloakInternalUrl" .) (include "renku.keycloakUrl" .) .Values.keycloak.install) | quote }}
             - name: RENKU_SSH_PROXY_KEYCLOAK_REALM
               value: {{ include "renku.keycloak.realm" . | quote }}
             - name: RENKU_SSH_PROXY_KEYCLOAK_CLIENT_ID

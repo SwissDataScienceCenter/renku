@@ -230,11 +230,10 @@ networkPolicies:
   allowAllIngressFromNamespaces: []
   sshProxy:
     ## Egress rules for the SSH proxy. The default allows DNS and traffic leaving the
-    ## cluster, which is needed to forward connections to the SSH proxies of remote
-    ## clusters, while blocking access to private IP ranges. If a remote cluster's SSH
-    ## proxy is reachable only on a private address, add a rule for it here.
-    ## The proxy additionally reaches Keycloak, data-services , secrets-storage and
-    ## sessions (same namespace) via rules hardcoded in the chart.
+    ## cluster (the public Keycloak URL and the SSH proxies of remote clusters), while
+    ## blocking access to private IP ranges. The chart always adds egress to data-services,
+    ## to sessions in this namespace and, with `keycloak.install`, to the bundled Keycloak. Anything else specific to your cluster, such as
+    ## the examples below, has to be added here.
     egress:
       - to:
           # DNS resolution
@@ -250,8 +249,7 @@ networkPolicies:
           - port: 53
             protocol: TCP
       - to:
-          # Allow access to anything outside the cluster: the public Keycloak URL resolves
-          # to the ingress controller and hairpins back in. Link-local is excluded because
+          # Allow access to anything outside the cluster. Link-local is excluded because
           # this pod is internet-facing and must not reach cloud metadata.
           - ipBlock:
               cidr: 0.0.0.0/0
@@ -260,14 +258,31 @@ networkPolicies:
                 - 172.16.0.0/12
                 - 192.168.0.0/16
                 - 169.254.0.0/16
-      ## Depending on the ingress controller you may need the hairpin rule below, as the
-      ## sessions egress documents. Example for ingress nginx:
+      ## With an external Keycloak the proxy gets its token from the public URL. In many clusters that URL
+      ## hairpins back to the ingress controller's private pod IP, which the rule above
+      ## blocks. Allow the ingress controller, example for ingress nginx on AKS:
       # - to:
       #     - namespaceSelector:
       #         matchLabels:
-      #           kubernetes.io/metadata.name: ingress-nginx
-      ## An external Keycloak on a private address needs its own egress entry, because
-      ## the private ranges are excluded above.
+      #           kubernetes.io/metadata.name: app-routing-system
+      #       podSelector:
+      #         matchLabels:
+      #           app: nginx
+      #   ports:
+      #     - port: 443
+      #       protocol: TCP
+      ## SSH proxies of remote clusters (renku-remote chart) running in this same cluster:
+      ## traffic to their LoadBalancer IP goes straight to the pod's private IP.
+      # - to:
+      #     - namespaceSelector: {}
+      #       podSelector:
+      #         matchLabels:
+      #           renku.io/ssh-proxy: remote
+      #   ports:
+      #     - port: ssh
+      #       protocol: TCP
+      ## An external Keycloak, or `sshProxy.keycloak.url`, on a private address needs its
+      ## own egress entry, because the private ranges are excluded above.
   sessions:
     egress:
       # NOTE: These prevent user sessions from accessing other services running in your cluster.
@@ -1369,9 +1384,11 @@ sshProxy:
   ##    It is also possible that a host key has just been changed.
   openSshHostKey:
   keycloak:
-    ## Keycloak URL for the proxy. Empty uses the public URL.
+    ## Keycloak URL for the proxy. Empty uses the bundled Keycloak's internal service
+    ## when `keycloak.install` is true, otherwise the public URL.
     ## Set it only when the cluster cannot reach the public URL, for example
-    ## when it cannot hairpin to its own ingress.
+    ## when it cannot hairpin to its own ingress. Allow egress to it in
+    ## `networkPolicies.sshProxy.egress`.
     url:
     ## With an external Keycloak (keycloakx.enabled=false) the init-realm job does
     ## not run: create the "ssh-proxy" client and its realm role by hand.

@@ -226,7 +226,7 @@ spec:
     - Ingress
   ingress:
     - from:
-        # Only allow ingress to secrets storage from notebooks, data services and the ssh-proxy
+        # Only allow ingress to secrets storage from notebooks and data services
         - podSelector:
             matchLabels:
               app: {{ template "renku.notebooks.name" . }}
@@ -234,10 +234,6 @@ spec:
         - podSelector:
             matchLabels:
               app: renku-data-service
-              release: {{ .Release.Name }}
-        - podSelector:
-            matchLabels:
-              app: renku-ssh-proxy
               release: {{ .Release.Name }}
       ports:
         - protocol: TCP
@@ -750,25 +746,17 @@ spec:
     {{- with .Values.networkPolicies.sshProxy.egress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
-    {{- if .Values.sshProxy.keycloak.url }}
+    {{- if and .Values.keycloak.install (not .Values.sshProxy.keycloak.url) }}
     - to:
-        # The URL override can point at the bundled Keycloak.
+        # The bundled Keycloak, reached on its internal service.
         - podSelector:
             matchLabels:
-              app.kubernetes.io/name: keycloakx
+              app: keycloak
+              app.kubernetes.io/instance: {{ include "keycloak.fullname" . }}
       ports:
         - protocol: TCP
-          port: http
+          port: 8080
     {{- end }}
-    - to:
-        # Access needed to authorize sessions (internal secret service).
-        - podSelector:
-            matchLabels:
-              app: renku-secrets-storage
-              release: {{ .Release.Name }}
-      ports:
-        - protocol: TCP
-          port: http
     - to:
         # Access to the SSH port of user sessions.
         - podSelector:
@@ -788,19 +776,6 @@ spec:
       ports:
         - protocol: TCP
           port: http
-    - to:
-        # Remote cluster SSH proxies (renku-remote chart) running in this same cluster.
-        # In-cluster traffic to a LoadBalancer IP is redirected straight to the pod, so
-        # the public-IP rule above never matches it; select the remote proxy pods instead.
-        # Any pod carrying this label can receive connections from the proxy, but the proxy
-        # only dials targets registered in data-services.
-        - namespaceSelector: {}
-          podSelector:
-            matchLabels:
-              renku.io/ssh-proxy: remote
-      ports:
-        - protocol: TCP
-          port: ssh
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
