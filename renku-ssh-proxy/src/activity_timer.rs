@@ -1,8 +1,8 @@
 use crate::data_services::Client;
-use russh::ChannelId;
-use russh::server;
+use crate::proxy_server::TargetHandler;
+use color_eyre::eyre::Result;
+use russh::{ChannelMsg, client, server};
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 #[cfg(test)]
@@ -15,32 +15,51 @@ pub struct ActivityTimer {
     activity_notify: Arc<Notify>,
     /// Cancelled when the SSH connection closes, which stops the timer.
     connection: CancellationToken,
-    pub timer_started: AtomicBool,
-    shell_channels: Mutex<Vec<ChannelId>>,
+    timer_started: AtomicBool,
 }
 
 struct ClientAlerts {
     handle: server::Handle,
-    timer: Arc<ActivityTimer>,
+    upstream: Arc<client::Handle<TargetHandler>>,
+}
+
+impl ClientAlerts {
+    /// Runs `command` in the session and waits for it to finish.
+    async fn exec(&self, command: String) -> Result<Option<u32>> {
+        let mut channel = self.upstream.channel_open_session().await?;
+        channel.exec(true, command).await?;
+        let mut status = None;
+        while let Some(msg) = channel.wait().await {
+            if let ChannelMsg::ExitStatus { exit_status } = msg {
+                status = Some(exit_status);
+            }
+        }
+        Ok(status)
+    }
+}
+
+/// Like `wall`: writes `text` to every pty in the session. VS Code terminals are ptys inside the
+/// session that never cross the proxy, and ssh shells get one from the session's sshd. Each write
+/// is backgrounded so a terminal that does not read cannot block the others. Terminals a tmux
+/// client draws on are skipped: the pane inside already gets the text.
+/// shortcut: only sees tmux on its default socket, add `screen` etc. if users hit doubles.
+fn pty_warning_command(text: &str) -> String {
+    let quoted = format!("'{}'", text.replace('\'', r"'\''"));
+    format!(
+        "skip=\" $(tmux list-clients -F '#{{client_tty}}' 2>/dev/null | tr '\\n' ' ')\"; \
+         for t in /dev/pts/[0-9]*; do case \"$skip\" in *\" $t \"*) continue;; esac; \
+         [ -w \"$t\" ] && printf '%s' {quoted} > \"$t\" & done 2>/dev/null"
+    )
 }
 
 impl crate::timer::SessionAlerts for ClientAlerts {
     async fn warn(&self, text: &str) {
-        let ids = self.timer.shell_channel_ids();
-        let count = ids.len();
-        for id in ids {
-            // A channel that closed between the snapshot and the write is not worth failing over.
-            // Stderr, not stdout: on a shell started without a pty (`ssh -T`), stdout would feed
-            // the remote command's stdin and run the text.
-            if let Err(err) = self
-                .handle
-                .extended_data(id, 1, format!("\r\n{text}\r\n"))
-                .await
-            {
-                log::warn!("Could not write the idle warning to {id}: {err:?}");
-            }
+        let command = pty_warning_command(text);
+        match tokio::time::timeout(std::time::Duration::from_secs(10), self.exec(command)).await {
+            Ok(Ok(status)) => log::debug!("Idle warning written to the session ptys: {status:?}"),
+            Ok(Err(err)) => log::warn!("Could not write the idle warning: {err:#}"),
+            Err(_) => log::warn!("Writing the idle warning timed out"),
         }
-        log::debug!("Idle warning handed to {count} shell channel(s)");
     }
 
     async fn disconnect(&self, reason: &str) {
@@ -61,7 +80,6 @@ impl ActivityTimer {
             activity_notify: Arc::new(Notify::new()),
             connection: CancellationToken::new(),
             timer_started: AtomicBool::new(false),
-            shell_channels: Mutex::new(Vec::new()),
         }
     }
 
@@ -69,28 +87,8 @@ impl ActivityTimer {
         self.connection.cancel();
     }
 
-    pub(crate) fn shell_channel_ids(&self) -> Vec<ChannelId> {
-        self.shell_channels
-            .lock()
-            .expect("shell channels mutex poisoned")
-            .clone()
-    }
-
-    pub(crate) fn remember_shell(&self, channel: ChannelId) {
-        let mut channels = self
-            .shell_channels
-            .lock()
-            .expect("shell channels mutex poisoned");
-        if !channels.contains(&channel) {
-            channels.push(channel);
-        }
-    }
-
-    pub(crate) fn forget_shell(&self, channel: ChannelId) {
-        self.shell_channels
-            .lock()
-            .expect("shell channels mutex poisoned")
-            .retain(|id| *id != channel);
+    pub(crate) fn is_started(&self) -> bool {
+        self.timer_started.load(Ordering::Relaxed)
     }
 
     pub(crate) fn touch(&self) {
@@ -104,6 +102,7 @@ impl ActivityTimer {
         session: &mut server::Session,
         target_host: String,
         client: Arc<Client>,
+        upstream: Arc<client::Handle<TargetHandler>>,
     ) {
         if self.timer_started.swap(true, Ordering::Relaxed) {
             return;
@@ -115,7 +114,7 @@ impl ActivityTimer {
             self.connection.clone(),
             Arc::new(ClientAlerts {
                 handle: session.handle(),
-                timer: Arc::clone(self),
+                upstream,
             }),
         );
     }
@@ -129,4 +128,41 @@ impl ActivityTimer {
     pub(crate) fn notified(&self) -> Notified<'_> {
         self.activity_notify.notified()
     }
+}
+
+#[test]
+fn test_pty_warning_command_skips_tmux_clients_and_quotes() {
+    let dir = std::env::temp_dir().join(format!("pty-warning-{}", std::process::id()));
+    let pts = dir.join("pts");
+    std::fs::create_dir_all(&pts).unwrap();
+    for name in ["0", "1", "ptmx"] {
+        std::fs::write(pts.join(name), "").unwrap();
+    }
+    let pts = pts.to_str().unwrap();
+    // a fake tmux whose only client draws on pts/0
+    let tmux = dir.join("tmux");
+    std::fs::write(&tmux, format!("#!/bin/sh\necho {pts}/0\n")).unwrap();
+    std::process::Command::new("chmod")
+        .arg("+x")
+        .arg(&tmux)
+        .status()
+        .unwrap();
+
+    let text = "it's \"$(touch pwned)\"\r\n";
+    let command = pty_warning_command(text).replace("/dev/pts", pts);
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    let status = std::process::Command::new("sh")
+        .args(["-c", &format!("{command}; wait")])
+        .current_dir(&dir)
+        .env("PATH", path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let read = |name: &str| std::fs::read_to_string(format!("{pts}/{name}")).unwrap();
+    assert_eq!(read("0"), "", "the tmux client terminal is skipped");
+    assert_eq!(read("1"), text, "the pane gets the text verbatim");
+    assert_eq!(read("ptmx"), "");
+    assert!(!dir.join("pwned").exists(), "the text is not run");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

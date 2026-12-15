@@ -48,7 +48,7 @@ pub struct Target {
     pub auth_key: Option<SessionAuthKey>,
 }
 
-struct TargetHandler {
+pub(crate) struct TargetHandler {
     expected_host_key: Option<PublicKey>,
 }
 
@@ -195,30 +195,30 @@ impl ProxyHandler {
         }
     }
 
-    fn start_timer(&mut self, session: &mut server::Session) {
-        let Some(session_name) = &self.session_name else {
+    async fn start_timer(&mut self, session: &mut server::Session) {
+        let Some(session_name) = self.session_name.clone() else {
             return;
         };
-        if let Some(timer) = &self.activity_timer {
-            timer.start_timer(session, session_name.clone(), self.client.clone());
+        let Some(timer) = self.activity_timer.clone() else {
+            return;
+        };
+        if timer.is_started() {
+            return;
         }
+        // The warning is written from inside the session, so the timer needs the upstream link.
+        let upstream = match self.connect_target().await {
+            Ok(upstream) => upstream,
+            Err(err) => {
+                log::warn!("Not starting the idle timer for {session_name}: {err:#}");
+                return;
+            }
+        };
+        timer.start_timer(session, session_name, self.client.clone(), upstream);
     }
 
     fn touch(&self) {
         if let Some(timer) = &self.activity_timer {
             timer.touch();
-        }
-    }
-
-    fn remember_shell(&self, channel: ChannelId) {
-        if let Some(timer) = &self.activity_timer {
-            timer.remember_shell(channel);
-        }
-    }
-
-    fn forget_shell(&self, channel: ChannelId) {
-        if let Some(timer) = &self.activity_timer {
-            timer.forget_shell(channel);
         }
     }
 
@@ -358,7 +358,7 @@ impl server::Handler for ProxyHandler {
         reply: server::ChannelOpenHandle,
         session: &mut server::Session,
     ) -> Result<()> {
-        self.start_timer(session);
+        self.start_timer(session).await;
         log::debug!("Entering channel_open_session");
         let client_id = channel.id();
         let upstream = self.connect_target().await?;
@@ -400,7 +400,6 @@ impl server::Handler for ProxyHandler {
     ) -> Result<(), Self::Error> {
         self.touch();
         log::debug!("Requesting shell...");
-        self.remember_shell(channel);
         let _ = self.forward(&channel, SshMsg::Shell).await;
         session.channel_success(channel)?;
         Ok(())
@@ -412,7 +411,6 @@ impl server::Handler for ProxyHandler {
         _session: &mut server::Session,
     ) -> Result<()> {
         log::debug!("Sending eof...");
-        self.forget_shell(channel);
         self.forward(&channel, SshMsg::Eof).await
     }
 
@@ -423,7 +421,6 @@ impl server::Handler for ProxyHandler {
     ) -> Result<()> {
         log::debug!("Remove channel {} on channel_close...", channel);
         self.channels.remove(&channel);
-        self.forget_shell(channel);
         Ok(())
     }
 
@@ -462,7 +459,6 @@ impl server::Handler for ProxyHandler {
     ) -> Result<()> {
         self.touch();
         log::debug!("Sending pty request...");
-        self.remember_shell(channel);
         self.forward(
             &channel,
             SshMsg::Pty {
@@ -524,7 +520,7 @@ impl server::Handler for ProxyHandler {
         reply: server::ChannelOpenHandle,
         session: &mut server::Session,
     ) -> Result<()> {
-        self.start_timer(session);
+        self.start_timer(session).await;
         if ProxyHandler::is_allowed_forward_target(host_to_connect) {
             let client_id = channel.id();
             log::debug!(
