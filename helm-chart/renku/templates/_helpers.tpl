@@ -171,6 +171,11 @@ KC_DB_PASSWORD: {{ $d.KC_DB_PASSWORD | default $d.DB_PASSWORD | default (b64enc 
 {{- end -}}
 {{- end -}}
 
+{{/* In-cluster URL of the bundled Keycloak (keycloak.install), bypassing the ingress. */}}
+{{- define "renku.keycloakInternalUrl" -}}
+{{- printf "http://%s-service:8080/auth/" (include "keycloak.fullname" .) -}}
+{{- end -}}
+
 {{- define "renku.keycloakIssuerUrl" -}}
 {{- printf "%s/realms/%s" (include "renku.keycloakUrl" . | trimSuffix "/") (include "renku.keycloak.realm" .) -}}
 {{- end -}}
