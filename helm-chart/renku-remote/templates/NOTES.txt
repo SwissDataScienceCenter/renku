@@ -65,11 +65,11 @@ SSH proxy enabled. To register this cluster with the main Renku deployment:
   {
     "name": "<cluster name>",
     "...": "existing fields",
-    "ssh": {
+    "ssh_settings": {
       "host": "<public IP/hostname of the ssh-proxy Service>",
       "port": {{ .Values.sshProxy.port }},
       "username": "renku-proxy",
-      "host_public_key": "<public key from step 1>",
+      "public_host_key": "<public key from step 1>",
       "session_secret_name": "{{ .Values.sshProxy.sessionKeysSecretName }}"
     }
   }

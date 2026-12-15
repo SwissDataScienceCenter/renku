@@ -45,6 +45,19 @@ RBAC, priority classes, the Amalthea operator and CSI-rClone.
 These are the requirements and steps to be done on the remote cluster
 that needs to be connected to an existing Renku deployment.
 
+There is a helm chart `renku-remote` provided to install required
+components in the remote cluster.
+
+```
+helm upgrade --install renku-remote helm-chart/renku-remote \
+     --namespace "<your-namespace>" \
+     --set sshProxy.enabled=true \ ## optional, if ssh access should be enabled
+     --set sshProxy.domain="ssh.<your-domain>" \ # optional, provide a domain name
+     --set mainRenkuUrl="https://main.renku.io" \ # url back to "main" renku
+     --set sshProxy.keycloak.clientSecret="ssh-proxy-keycloak" \ # secret name where the keycloak client secret is placed
+     --set sshProxy.keycloak.url="http://keycloak/auth/" # url to keycloak
+```
+
 ### Network
 
 - Ingress from public Internet
@@ -259,48 +272,6 @@ You should be able to at least list pods in the namespace of the remote cluster.
 KUBECONFIG=<path to kubeconfig.yml> kubectl -n <namespace> get pods
 ```
 
-### Deploy the User Session Operator (AmaltheaSession)
-
-- Retrieve the helm chart repository:
-
-  ```bash
-  helm repo add renku https://swissdatasciencecenter.github.io/helm-charts
-  helm repo update
-  ```
-
-- User session operator in the `renku-user-sessions` dedicated namespace, with the default priority class and remote service account:
-
-  ```bash
-  helm install \
-    --generate-name \
-    --create-namespace \
-    --namespace renku-user-sessions \
-    renku/amalthea-sessions
-  ```
-
-:::note
-The versions of the Amalthea operator between the local and remote clusters must be identical.
-Please reach out to the local cluster administrator to check which version you should use.
-:::
-
-### Deploy CSI-rClone
-
-CSI-rClone has to run on every node on the remote cluster where sessions may run.
-Therefore you need to make sure you add the correct tolerations in the values file for the
-Helm chart for any taints you may add on nodes intended for user sessions.
-
-```bash
-helm install \
---create-namespace \
---namespace csi-rclone \
-csi-rclone \
-renku/csi-rclone
-```
-
-:::note
-The versions of the CSI-rClone between the local and remote clusters must be identical.
-Please reach out to the local cluster administrator to check which version you should use.
-:::
 
 ## Local cluster configuration
 
@@ -383,6 +354,73 @@ _you have to set_ `"session_tls_secret_name": ""` as well, otherwise the API cal
 :::note
 If creating the resource pool fails with a message like `Could not find cluster with id XXXXXX in the list of clusters`. This means that you either got the cluster ID wrong or you need to restart the `data_service`, `k8s_watcher` and `data_tasks` services after you have added a new kubeconfig to the kubeconfigs secret.
 :::
+
+#### SSH access
+
+When the remote cluster is used for sessions with ssh access, the ssh
+link between main renku and the remote cluster that handles the
+sessions must be established. This consists of two separate
+connections that must be configured.
+
+1. ssh keys needs to be exchanged, to connect via ssh
+2. a keycloak client secret must be setup so the remote cluster can do
+   HTTP requests to the main renku data service
+
+When installing the remote cluster via the helm chart (see above),
+you'll get a openssh public key as a result. This must be added to the
+JSON payload of the registration request outlined above, together with
+more information about the ssh connection:
+
+```
+{
+  "name": "Remote Cluster",
+  ...
+  "ssh_settings": {
+    "target_host": "10.0.0.2",
+    "target_port": 22,
+    "username": "renku",
+    "public_host_key": "<remote_host_key_pub>"
+  }
+}
+```
+
+The `ssh_settings` is an optional key and if defined, will tell main
+renku how to connect via SSH to the remote cluster. The
+`public_host_key` must be the openssh public key obtained as a result
+from the helm install of the remote cluster. It can be otherwise
+obtained easily from the remote cluster any time:
+
+```
+kubectl -n $NS get secret renku-remote-ssh-proxy -o jsonpath='{.data.openSshHostKey}' \
+  | base64 -d | ssh-keygen -y -f /dev/stdin | tee /tmp/hostkey-R.pub
+
+```
+
+Replace `renku-remote-ssh-proxy` with the secret name from your installation.
+
+Once you registered the remote cluster with that request, the response
+from main renku contains its own public key. This must be supplied to
+the remote cluster, to complete the key exchange. After that both
+public keys are known to each other and main renku can connect via ssh
+to the remote cluster. Just run helm again with the received public key:
+
+```
+helm upgrade {{ .Release.Name }} helm-chart/renku-remote \
+  --namespace $NS \
+  --reuse-values \
+  --set sshProxy.authorizedKey="<auth_public_key from main-renku>"
+```
+
+If you haven't stored the pubkey from the response, you can obtain it
+similar to it was done with the remote cluster:
+
+```
+kubectl -n $MAIN_NS get secrets renku-ssh-identities -o json | \
+  jq -r '.data."01M7WY52SWT7PGC0Y2SBD469Z5"|@base64d' | ssh-keygen -yf /dev/stdin
+```
+
+You need to replace `01M7WY52SWT7PGC0Y2SBD469Z5` with the actual
+cluster ID of your remote cluster. Just use the api to obtain that id.
 
 ### Security considerations
 
