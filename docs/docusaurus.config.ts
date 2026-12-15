@@ -96,6 +96,130 @@ const config: Config = {
 
   themes: ["@docusaurus/theme-mermaid"],
 
+  plugins: [
+    [
+      "@docusaurus/plugin-client-redirects",
+      {
+        redirects: [
+          {
+            from: "/docs/users/sessions/environment",
+            to: "/docs/users/compute/environment",
+          },
+          {
+            from: "/docs/users/sessions/session-launcher",
+            to: "/docs/users/compute/launcher",
+          },
+          {
+            from: "/docs/users/sessions/session",
+            to: "/docs/users/compute/session",
+          },
+          {
+            from: "/docs/users/sessions/resource-pools-and-classes",
+            to: "/docs/users/compute/resource-pools-and-classes",
+          },
+          {
+            from: "/docs/users/sessions/alerts/high-memory-usage",
+            to: "/docs/users/compute/alerts/high-memory-usage",
+          },
+          {
+            from: "/docs/users/sessions/alerts/low-disk-space",
+            to: "/docs/users/compute/alerts/low-disk-space",
+          },
+          {
+            from: "/docs/users/sessions/alerts/session-restarted",
+            to: "/docs/users/compute/alerts/session-restarted",
+          },
+          {
+            from: "/docs/users/sessions/cscs-integration",
+            to: "/docs/users/compute/session/guides/cscs-integration",
+          },
+          {
+            from: [
+              "/docs/users/sessions/guides/environments",
+              "/docs/users/sessions/guides/add-session-launcher-to-project",
+            ],
+            to: "/docs/users/compute/session/guides/add-a-session-launcher-to-your-project",
+          },
+          {
+            from: "/docs/users/sessions/guides/create-environment-for-your-session",
+            to: "/docs/users/compute/environment",
+          },
+          {
+            from: [
+              "/docs/users/sessions/guides/create-environment-with-custom-packages-installed",
+              "/docs/users/sessions/guides/environments/create-environment-with-custom-packages-installed",
+            ],
+            to: "/docs/users/compute/environment/guides/create-environment-with-custom-packages-installed",
+          },
+          {
+            from: [
+              "/docs/users/sessions/guides/create-environment-with-custom-packages-private-code-repository",
+              "/docs/users/sessions/guides/environments/create-environment-with-custom-packages-private-code-repository",
+            ],
+            to: "/docs/users/compute/environment/guides/create-environment-with-custom-packages-private-code-repository",
+          },
+          {
+            from: [
+              "/docs/users/sessions/guides/use-your-own-docker-image-for-renku-session",
+              "/docs/users/sessions/guides/environments/use-your-own-docker-image-for-renku-session",
+            ],
+            to: "/docs/users/compute/environment/guides/use-your-own-docker-image-for-renku-session",
+          },
+          {
+            from: [
+              "/docs/users/sessions/guides/install-packages-on-the-fly-in-your-session",
+              "/docs/users/sessions/guides/environments/install-packages-on-the-fly-in-your-session",
+            ],
+            to: "/docs/users/compute/session/guides/install-packages-on-the-fly-in-your-session",
+          },
+          {
+            from: "/docs/users/sessions/guides/connect-to-renku-session-from-your-local-vscode",
+            to: "/docs/users/compute/session/guides/connect-to-renku-session-from-your-local-vscode",
+          },
+          {
+            from: "/docs/users/sessions/guides/share-session-launch-link",
+            to: "/docs/users/compute/session/guides/share-session-launch-link",
+          },
+          {
+            from: "/docs/users/sessions/guides/select-compute-resources-for-session",
+            to: "/docs/users/compute/guides/select-compute-resources-for-session",
+          },
+          {
+            from: "/docs/users/sessions/guides/configure-session-secret",
+            to: "/docs/users/compute/guides/configure-session-secret",
+          },
+          {
+            from: "/docs/users/sessions/guides/handle-long-training-runs",
+            to: "/docs/users/compute/job/guides/handle-long-training-runs",
+          },
+          {
+            from: [
+              "/docs/users/sessions/guides/set-up-shiny-app-launcher",
+              "/docs/users/sessions/guides/create-custom-environment-and-launcher-for-shiny-app",
+              "/docs/users/sessions/guides/create-streamlit-app",
+              "/docs/users/compute/app/guides/set-up-shiny-app-launcher",
+              "/docs/users/compute/app/guides/create-custom-environment-and-launcher-for-shiny-app",
+              "/docs/users/compute/app/guides/create-streamlit-app",
+            ],
+            to: "/docs/users/compute/app",
+          },
+          {
+            from: "/docs/users/use-cases/host-app",
+            to: "/docs/users/compute/app/guides/host-app",
+          },
+          {
+            from: "/docs/users/faq",
+            to: "/docs/users/knowledge-base/faq",
+          },
+          {
+            from: "/docs/users/use-cases/nexus_PHRT_Workshop_Materials",
+            to: "/docs/users/use-cases/Demo-Workshop-Material",
+          },
+        ],
+      },
+    ],
+  ],
+
   // Even if you don't use internationalization, you can use this field to set
   // useful metadata like html lang. For example, if your site is Chinese, you
   // may want to replace "en" with "zh-Hans".
