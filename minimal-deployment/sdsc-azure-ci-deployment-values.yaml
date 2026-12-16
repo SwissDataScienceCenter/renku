@@ -6,10 +6,10 @@ authz:
     repository: harbor.dev.renku.ch/dockerhub_cache/authzed/spicedb
   resources:
     limits:
-      memory: 75Mi
+      memory: 256Mi
     requests:
       cpu: 50m
-      memory: 75Mi
+      memory: 256Mi
 cnpg:
   extraSpec:
     enablePDB: false
