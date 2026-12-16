@@ -1,3 +1,4 @@
+use crate::activity::REFRESH_WINDOW;
 use crate::data_services::Client;
 use crate::proxy_server::TargetHandler;
 use color_eyre::eyre::Result;
@@ -38,18 +39,39 @@ impl ClientAlerts {
     }
 }
 
+const WARNED_LOCK: &str = "/tmp/.renku-idle-warned";
+
 /// Like `wall`: writes `text` to every pty in the session. VS Code terminals are ptys inside the
-/// session that never cross the proxy, and ssh shells get one from the session's sshd. Each write
-/// is backgrounded so a terminal that does not read cannot block the others; stdout and stderr go
-/// to /dev/null first, as a blocked write would otherwise hold the exec channel open. Terminals a tmux
-/// client draws on are skipped: the pane inside already gets the text.
+/// session that never cross the proxy, and ssh shells get one from the session's sshd.
+/// Every connection to the session has its own timer and they all warn at the same deadline, so
+/// a lock lets only the first one write. It lives `REFRESH_WINDOW`: far longer than the seconds
+/// between timers warning for one deadline, and shorter than the gap to the next warning, at least
+/// `REFRESH_WINDOW * 2` for any idle threshold the timer supports (see `MIN_RELIABLE_IDLE_THRESHOLD`).
 /// shortcut: only sees tmux on its default socket, add `screen` etc. if users hit doubles.
 fn pty_warning_command(text: &str) -> String {
-    let quoted = format!("'{}'", text.replace('\'', r"'\''"));
+    let quoted_text = format!("'{}'", text.replace('\'', r"'\''"));
+    let lock_max_age_minutes = REFRESH_WINDOW.as_secs() / 60;
     format!(
-        "exec >/dev/null 2>&1; skip=\" $(tmux list-clients -F '#{{client_tty}}' 2>/dev/null | tr '\\n' ' ')\"; \
-         for t in /dev/pts/[0-9]*; do case \"$skip\" in *\" $t \"*) continue;; esac; \
-         [ -w \"$t\" ] && printf '%s' {quoted} > \"$t\" & done"
+        r#"
+        # a write blocked on a terminal would otherwise hold the exec channel open
+        exec >/dev/null 2>&1
+        lock={WARNED_LOCK}
+
+        # drop a lock left by an earlier warning
+        find "$lock" -maxdepth 0 -mmin +{lock_max_age_minutes} -exec rmdir {{}} \;
+        # only a fresh lock skips: if none can be made, or an old one stays, warn anyway
+        if ! mkdir "$lock"; then
+            [ -n "$(find "$lock" -maxdepth 0 -mmin -{lock_max_age_minutes})" ] && exit 0
+        fi
+
+        # the pane inside a tmux client gets the text, so skip the terminal it draws on
+        skip=" $(tmux list-clients -F '#{{client_tty}}' | tr '\n' ' ')"
+        for t in /dev/pts/[0-9]*; do
+            case "$skip" in *" $t "*) continue ;; esac
+            # backgrounded so a terminal that does not read cannot block the others
+            [ -w "$t" ] && printf '%s' {quoted_text} > "$t" &
+        done
+        "#
     )
 }
 
@@ -150,10 +172,13 @@ fn test_pty_warning_command_skips_tmux_clients_and_quotes() {
         .unwrap();
 
     let text = "it's \"$(touch pwned)\"\r\n";
-    let command = pty_warning_command(text).replace("/dev/pts", pts);
+    let lock = dir.join("warned");
+    let command = pty_warning_command(text)
+        .replace("/dev/pts", pts)
+        .replace(WARNED_LOCK, lock.to_str().unwrap());
     let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
     let status = std::process::Command::new("sh")
-        .args(["-c", &format!("{command}; wait")])
+        .args(["-c", &format!("{command}\nwait")])
         .current_dir(&dir)
         .env("PATH", path)
         .status()
@@ -182,7 +207,10 @@ fn test_pty_warning_command_does_not_wait_for_a_blocked_terminal() {
             .unwrap()
             .success()
     );
-    let command = pty_warning_command("hi").replace("/dev/pts", pts.to_str().unwrap());
+    let lock = dir.join("warned");
+    let command = pty_warning_command("hi")
+        .replace("/dev/pts", pts.to_str().unwrap())
+        .replace(WARNED_LOCK, lock.to_str().unwrap());
     // piped stdout: output() returns only once every holder of the pipe has closed it, as the
     // exec channel does
     let child = std::process::Command::new("sh")
@@ -196,5 +224,65 @@ fn test_pty_warning_command_does_not_wait_for_a_blocked_terminal() {
     // reading the fifo lets the blocked write finish
     assert_eq!(std::fs::read_to_string(&fifo).unwrap(), "hi");
     assert!(done.is_ok(), "the command waited for the blocked terminal");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn test_pty_warning_command_warns_once_for_many_connections() {
+    let dir = std::env::temp_dir().join(format!("pty-once-{}", std::process::id()));
+    let pts = dir.join("pts");
+    std::fs::create_dir_all(&pts).unwrap();
+    std::fs::write(pts.join("0"), "").unwrap();
+    let lock = dir.join("warned");
+    let command = pty_warning_command("hi")
+        .replace("/dev/pts", pts.to_str().unwrap())
+        .replace(WARNED_LOCK, lock.to_str().unwrap());
+    let run = || {
+        let status = std::process::Command::new("sh")
+            .args(["-c", &format!("{command}\nwait")])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    let older_than_the_lock = format!("{} minutes ago", REFRESH_WINDOW.as_secs() / 60 * 2);
+    // reads what the last run wrote and clears it, so a skipped run reads empty
+    let take = || {
+        let written = std::fs::read_to_string(pts.join("0")).unwrap();
+        std::fs::write(pts.join("0"), "").unwrap();
+        written
+    };
+
+    run();
+    assert_eq!(take(), "hi", "the first connection warns");
+    run();
+    assert_eq!(take(), "", "a second connection does not warn again");
+
+    let old = std::process::Command::new("touch")
+        .args(["-d", &older_than_the_lock])
+        .arg(&lock)
+        .status()
+        .unwrap();
+    assert!(old.success());
+    run();
+    assert_eq!(
+        take(),
+        "hi",
+        "a lock from an earlier warning does not block the next"
+    );
+
+    // rmdir fails on a non-empty folder, so this old lock cannot be removed
+    std::fs::write(lock.join("stuck"), "").unwrap();
+    let old = std::process::Command::new("touch")
+        .args(["-d", &older_than_the_lock])
+        .arg(&lock)
+        .status()
+        .unwrap();
+    assert!(old.success());
+    run();
+    assert_eq!(
+        take(),
+        "hi",
+        "an old lock that cannot be removed does not silence the warning"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
