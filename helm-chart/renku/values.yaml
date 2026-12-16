@@ -992,6 +992,11 @@ notebooks:
     # sessions, so that can't be configured.
     hibernatedSecondsThreshold:
       registered: 259200 # 72 hours
+    # How long a session can be in a failed state before it is hibernated.
+    # A value of zero means failed sessions are never hibernated automatically.
+    # This value applies to both registered and anonymous users' sessions.
+    failedSecondsThreshold:
+      registered: 0
     maxAgeSecondsThreshold:
       anonymous: 0 # do not cull sessions solely based on age (use activity)
       registered: 0 # do not cull sessions solely based on age (use activity)
