@@ -49,7 +49,6 @@ The remote clusters do not need a full Renku deployment. But just some custom ma
 RBAC, priority classes, the Amalthea operator and CSI-rClone.
 :::
 
-
 ## Remote cluster configuration
 
 The configuration of the remote cluster is recommended to do via the
@@ -129,6 +128,7 @@ service account secret `<release>-cross-cluster-token`, here the
 default `renku-remote-cross-cluster-token`.
 
 _create-remote-cluster-config.sh_:
+
 ```
 #/usr/bin/env bash
 rc_ns="<your-remote-cluster-ns>"
@@ -160,13 +160,12 @@ kubectl -n "$rc_ns" get secret -ojson renku-remote-cross-cluster-token | \
        "current-context": $cluster}' | yq -p=json -o=yaml -P -
 ```
 
-<details>
-
-<summary>
-
 ### Manual
 
-</summary>
+Installing the remote cluster via the helm chart is recommended. The
+following describes the steps required for a remote cluster, these are
+packaged up in the helm chart. If installation via helm went fine, you
+can skip this section.
 
 #### Network
 
@@ -425,9 +424,6 @@ The versions of the CSI-rClone between the local and remote clusters must be ide
 Please reach out to the local cluster administrator to check which version you should use.
 :::
 
-</details>
-
-
 ## Local cluster configuration
 
 ### Kubeconfig secret
@@ -476,12 +472,12 @@ The key of the Kubernetes secret should match the `config_name` field in the pay
 for registering the cluster with the API.
 :::
 
-
 With the [above script creating the remote cluster
 config](#create-remote-cluster-config), the following uses it to
 construct the secret to apply to the local cluster.
 
 _setup-remote-cluster.sh_:
+
 ```
 #/usr/bin/env bash
 local_ns="<renku-local-ns>"
@@ -593,7 +589,6 @@ kubectl -n $local_ns get secrets renku-ssh-identities -o json | \
 
 You need to replace `01M7WY52SWT7PGC_CLUSTER_ID` with the actual
 cluster ID of your remote cluster. Just use the api to obtain that id.
-
 
 ### Security considerations
 
