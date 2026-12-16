@@ -256,7 +256,18 @@ impl Client {
     /// The ssh proxy does not have permission to patch with the exact timestamp
     /// because it may push the activity back in time and cause the session to be hibernated sooner.
     pub async fn touch_session(&self, session: &str) -> SessionResult<()> {
-        let resp = self.patch_last_interaction(session, "now").await?;
+        let url = self
+            .make_interaction_url(session)
+            .map_err(SessionError::Failed)?;
+        log::debug!("Touch session interaction: {url}");
+        let resp = self
+            .with_token(|token| {
+                self.client
+                    .patch(url.clone())
+                    .bearer_auth(token)
+                    .json(&serde_json::json!({"lastInteraction": "now"}))
+            })
+            .await?;
         if resp.status().is_success() {
             Ok(())
         } else {
@@ -265,24 +276,6 @@ impl Client {
                 resp.status()
             )))
         }
-    }
-
-    async fn patch_last_interaction(
-        &self,
-        session: &str,
-        value: &str,
-    ) -> SessionResult<reqwest::Response> {
-        let url = self
-            .make_interaction_url(session)
-            .map_err(SessionError::Failed)?;
-        log::debug!("Touch session interaction ({value}): {url}");
-        self.with_token(|token| {
-            self.client
-                .patch(url.clone())
-                .bearer_auth(token)
-                .json(&serde_json::json!({ "lastInteraction": value }))
-        })
-        .await
     }
 
     // Calls the data services API to get the status of a Renku session.

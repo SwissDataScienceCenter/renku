@@ -24,16 +24,6 @@ pub(crate) trait SessionAlerts: Send + Sync {
     fn disconnect(&self, reason: &str) -> impl Future<Output = ()> + Send;
 }
 
-pub(crate) fn spawn_timer<C: SessionClient + 'static, A: SessionAlerts + 'static>(
-    client: Arc<C>,
-    session: String,
-    notify: Arc<Notify>,
-    connection: CancellationToken,
-    alerts: Arc<A>,
-) {
-    tokio::spawn(run_timer(client, session, notify, connection, alerts));
-}
-
 /// When to warn and when to close for a session that hibernates at `hibernates_at`. Either may
 /// already be in the past, in which case it fires at once.
 fn alarms(hibernates_at: Instant) -> (Option<Instant>, Option<Instant>) {

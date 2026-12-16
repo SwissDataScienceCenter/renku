@@ -40,15 +40,16 @@ impl ClientAlerts {
 
 /// Like `wall`: writes `text` to every pty in the session. VS Code terminals are ptys inside the
 /// session that never cross the proxy, and ssh shells get one from the session's sshd. Each write
-/// is backgrounded so a terminal that does not read cannot block the others. Terminals a tmux
+/// is backgrounded so a terminal that does not read cannot block the others; stdout and stderr go
+/// to /dev/null first, as a blocked write would otherwise hold the exec channel open. Terminals a tmux
 /// client draws on are skipped: the pane inside already gets the text.
 /// shortcut: only sees tmux on its default socket, add `screen` etc. if users hit doubles.
 fn pty_warning_command(text: &str) -> String {
     let quoted = format!("'{}'", text.replace('\'', r"'\''"));
     format!(
-        "skip=\" $(tmux list-clients -F '#{{client_tty}}' 2>/dev/null | tr '\\n' ' ')\"; \
+        "exec >/dev/null 2>&1; skip=\" $(tmux list-clients -F '#{{client_tty}}' 2>/dev/null | tr '\\n' ' ')\"; \
          for t in /dev/pts/[0-9]*; do case \"$skip\" in *\" $t \"*) continue;; esac; \
-         [ -w \"$t\" ] && printf '%s' {quoted} > \"$t\" & done 2>/dev/null"
+         [ -w \"$t\" ] && printf '%s' {quoted} > \"$t\" & done"
     )
 }
 
@@ -107,7 +108,7 @@ impl ActivityTimer {
         if self.timer_started.swap(true, Ordering::Relaxed) {
             return;
         }
-        crate::timer::spawn_timer(
+        tokio::spawn(crate::timer::run_timer(
             client,
             target_host,
             Arc::clone(&self.activity_notify),
@@ -116,7 +117,7 @@ impl ActivityTimer {
                 handle: session.handle(),
                 upstream,
             }),
-        );
+        ));
     }
 
     #[cfg(test)]
@@ -164,5 +165,36 @@ fn test_pty_warning_command_skips_tmux_clients_and_quotes() {
     assert_eq!(read("1"), text, "the pane gets the text verbatim");
     assert_eq!(read("ptmx"), "");
     assert!(!dir.join("pwned").exists(), "the text is not run");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn test_pty_warning_command_does_not_wait_for_a_blocked_terminal() {
+    let dir = std::env::temp_dir().join(format!("pty-blocked-{}", std::process::id()));
+    let pts = dir.join("pts");
+    std::fs::create_dir_all(&pts).unwrap();
+    // a fifo with no reader blocks the write, like a terminal paused with Ctrl+S
+    let fifo = pts.join("0");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let command = pty_warning_command("hi").replace("/dev/pts", pts.to_str().unwrap());
+    // piped stdout: output() returns only once every holder of the pipe has closed it, as the
+    // exec channel does
+    let child = std::process::Command::new("sh")
+        .args(["-c", &command])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(child.wait_with_output()).unwrap());
+    let done = rx.recv_timeout(std::time::Duration::from_secs(5));
+    // reading the fifo lets the blocked write finish
+    assert_eq!(std::fs::read_to_string(&fifo).unwrap(), "hi");
+    assert!(done.is_ok(), "the command waited for the blocked terminal");
     std::fs::remove_dir_all(&dir).unwrap();
 }
