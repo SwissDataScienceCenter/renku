@@ -39,6 +39,10 @@ Do you need more resources than are available in RenkuLab’s public resource cl
 
 ## Using spot instances
 
-Some resource pools are configured with resource classes which utilize "spot" instances. These resource classes are significantly (approximately 5x) cheaper than their on-demand equivalents, but they are preemptible, which means that they _can be interrupted and restarted at any time_.
+Some resource pools are configured with resource classes which utilize "spot" instances. Spot classes are named accordingly and identified easily in the resource class selection drop-down:
 
-We therefore encourage the use of spot resources for jobs but not for interactive sessions. In addition, you must write your job scripts in such a way that they checkpoint progress as frequently as is practical and restart from a checkpoint, if one is available. Some trial and error may be needed to determine the correct checkpointing frequency; too often and the job is bogged down by checkpoint writing, too seldom and too much compute time is wasted due to preemption.
+<p class="image-container-l">
+![Spot Resource Classes](./spot-classes.png)
+</p>
+
+These resource classes are significantly (approximately 5x) cheaper than their on-demand equivalents, but they are preemptible, which means that they _can be interrupted and restarted at any time_ without warning. We encourage the use of spot resources for jobs but not for interactive sessions. In addition, job scripts must be written in such a way that they checkpoint progress as frequently as is practical and restart from a checkpoint, if one is available. Some trial and error may be needed to determine the correct checkpointing frequency; too often and the job is bogged down by checkpoint writing, too seldom and too much compute time is wasted due to preemption.
