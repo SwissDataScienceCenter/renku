@@ -5,6 +5,10 @@ For changes that require manual steps other than changing values, please check o
 Please follow this convention when adding a new row
 * `<type: NEW|EDIT|DELETE> - *<resource name>*: <details>`
 
+## Upgrading to Renku 2.27.0
+
+* NEW `initialisationJobs.ttlSecondsAfterFinished`: allows to configure Renku's initialization jobs time to live after finishing. Default is 3600 seconds. Can be set to null to keep the jobs.
+
 ## Upgrading to Renku 2.26.0
 
 * DELETE `dataService.projectStorage`: project storage is now handled by admin users by creating storage flavors,

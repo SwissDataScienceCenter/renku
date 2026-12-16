@@ -201,6 +201,10 @@ global:
       cidr: ""
       # cidr: 10.1.2.3/32
       port: 3128
+
+initialisationJobs:
+  ttlSecondsAfterFinished: 3600
+
 ## Ingress configuration
 ## See: https://kubernetes.io/docs/concepts/services-networking/ingress/
 ingress:

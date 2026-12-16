@@ -9,6 +9,7 @@ metadata:
     chart: {{ template "renku.chart" . }}
 spec:
   backoffLimit: 12
+  ttlSecondsAfterFinished: {{ .Values.initialisationJobs.ttlSecondsAfterFinished }}
   template:
     metadata:
       name: "{{.Release.Name}}-init-keycloak-realms"

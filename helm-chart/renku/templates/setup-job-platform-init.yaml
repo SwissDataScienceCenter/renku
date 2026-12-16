@@ -10,6 +10,7 @@ metadata:
   annotations:
     "helm.sh/hook": pre-install,pre-upgrade,pre-rollback
 spec:
+  ttlSecondsAfterFinished: {{ .Values.initialisationJobs.ttlSecondsAfterFinished }}
   template:
     metadata:
       name: {{ .Release.Name }}-platform-init
