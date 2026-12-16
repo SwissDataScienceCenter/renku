@@ -36,3 +36,9 @@ On RenkuLab, the following resources classes are publicly available (in the “p
 ## Request a Custom Resource Pool {#request-custom-resource-pool}
 
 Do you need more resources than are available in RenkuLab’s public resource classes? [Contact](/docs/users/community) us! We can configure a custom resource pool for your needs upon demand. We apply flat, transparent pricing, passing down infra rates.
+
+## Using spot instances
+
+Some resource pools are configured with resource classes which utilize "spot" instances. These resource classes are significantly (approximately 5x) cheaper than their on-demand equivalents, but they are preemptible, which means that they _can be interrupted and restarted at any time_.
+
+We therefore encourage the use of spot resources for jobs but not for interactive sessions. In addition, you must write your job scripts in such a way that they checkpoint progress as frequently as is practical and restart from a checkpoint, if one is available. Some trial and error may be needed to determine the correct checkpointing frequency; too often and the job is bogged down by checkpoint writing, too seldom and too much compute time is wasted due to preemption.
