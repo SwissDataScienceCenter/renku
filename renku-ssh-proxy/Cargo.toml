@@ -42,6 +42,7 @@ ssh-key = { version = "=0.7.0-rc.12", features = [
 ] }
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-rustls = "0.26.6"
+tokio-util = "0.7"
 toml = "1.2.3"
 
 [dev-dependencies]

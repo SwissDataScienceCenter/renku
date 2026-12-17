@@ -10,7 +10,6 @@ mod proxy_server;
 pub(crate) mod secret_name;
 pub(crate) mod ssh_key;
 pub(crate) mod timer;
-pub(crate) mod warning;
 pub use config::Settings;
 pub use config::generate_completions;
 pub use proxy_server::serve_proxy;
