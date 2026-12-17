@@ -820,16 +820,18 @@ ui:
         prometheus.io/path: "/metrics"
         prometheus.io/port: "8080"
         prometheus.io/scrape: "true"
-amalthea:
+amalthea-sessions:
   scope:
     clusterWide: false
   deployCrd: true
-  resources:
-    requests:
-      cpu: 20m
-      memory: 200Mi
-    limits:
-      memory: 200Mi
+  controllerManager:
+    manager:
+      resources:
+        requests:
+          cpu: 20m
+          memory: 200Mi
+        limits:
+          memory: 200Mi
 csi-rclone: {}
   # This section is only relevant if you are installing csi-rclone as part of Renku
   ## Name of the csi storage class to use for RClone/Cloudstorage. Should be unique per cluster.
