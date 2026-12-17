@@ -72,7 +72,8 @@ impl InputTimes {
             return None;
         }
         let input_at = self.last_input?;
-        let age = Instant::now().saturating_duration_since(input_at);
+        let now = Instant::now();
+        let age = now.saturating_duration_since(input_at);
         if age > MAX_UNREPORTED_INPUT_AGE {
             log::info!(
                 "Dropping input from {age:?} ago on session {session}: older than {MAX_UNREPORTED_INPUT_AGE:?}"
@@ -83,12 +84,11 @@ impl InputTimes {
         if renku_last_interaction.is_some_and(|renku_at| renku_at >= input_at) {
             log::debug!(
                 "Renku already has a later interaction for session {session}; not reporting input from {:?} ago",
-                Instant::now().saturating_duration_since(input_at),
+                now.saturating_duration_since(input_at),
             );
             self.has_unreported_input = false;
             return None;
         }
-        let now = Instant::now();
         log::debug!(
             "Reporting input from {:?} ago on session {session}",
             now.saturating_duration_since(input_at),

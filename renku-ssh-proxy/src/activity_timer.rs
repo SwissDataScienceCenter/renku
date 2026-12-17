@@ -39,30 +39,39 @@ impl ClientAlerts {
     }
 }
 
-const WARNED_LOCK: &str = "/tmp/.renku-idle-warned";
+// not the old `.renku-idle-warned`: a folder left there by an earlier proxy could not be locked
+const WARNED_LOCK: &str = "/tmp/.renku-idle-warning";
 
 /// Like `wall`: writes `text` to every pty in the session. VS Code terminals are ptys inside the
 /// session that never cross the proxy, and ssh shells get one from the session's sshd.
 /// Every connection to the session has its own timer and they all warn at the same deadline, so
-/// a lock lets only the first one write. It lives `REFRESH_WINDOW`: far longer than the seconds
-/// between timers warning for one deadline, and shorter than the gap to the next warning, at least
-/// `REFRESH_WINDOW * 2` for any idle threshold the timer supports (see `MIN_RELIABLE_IDLE_THRESHOLD`).
+/// they take turns on a `flock` and only the first, which finds no recent stamp, writes. A stamp
+/// lives `REFRESH_WINDOW`: far longer than the seconds between timers warning for one deadline,
+/// and shorter than the gap to the next warning, at least `REFRESH_WINDOW * 2` for any idle
+/// threshold the timer supports (see `MIN_RELIABLE_IDLE_THRESHOLD`).
+/// Without tmux, or with no tmux server, nothing is skipped and every pty gets the text.
 /// shortcut: only sees tmux on its default socket, add `screen` etc. if users hit doubles.
 fn pty_warning_command(text: &str) -> String {
     let quoted_text = format!("'{}'", text.replace('\'', r"'\''"));
-    let lock_max_age_minutes = REFRESH_WINDOW.as_secs() / 60;
+    let stamp_max_age_seconds = REFRESH_WINDOW.as_secs();
     format!(
         r#"
         # a write blocked on a terminal would otherwise hold the exec channel open
         exec >/dev/null 2>&1
         lock={WARNED_LOCK}
 
-        # drop a lock left by an earlier warning
-        find "$lock" -maxdepth 0 -mmin +{lock_max_age_minutes} -exec rmdir {{}} \;
-        # only a fresh lock skips: if none can be made, or an old one stays, warn anyway
-        if ! mkdir "$lock"; then
-            [ -n "$(find "$lock" -maxdepth 0 -mmin -{lock_max_age_minutes})" ] && exit 0
-        fi
+        # true if another connection warned for this deadline. If the file cannot be opened or
+        # read, warn anyway; without flock, or if it times out, check the stamp unlocked
+        # fd 9 lives only in this subshell, so the lock is gone before any terminal is written
+        already_warned() (
+            exec 9>>"$lock" || exit 1
+            flock -w 5 9
+            now=$(date +%s)
+            [ "$(cat "$lock")" -gt "$((now - {stamp_max_age_seconds}))" ] && exit 0
+            echo "$now" > "$lock"
+            exit 1
+        )
+        already_warned && exit 0
 
         # the pane inside a tmux client gets the text, so skip the terminal it draws on
         skip=" $(tmux list-clients -F '#{{client_tty}}' | tr '\n' ' ')"
@@ -244,7 +253,6 @@ fn test_pty_warning_command_warns_once_for_many_connections() {
             .unwrap();
         assert!(status.success());
     };
-    let older_than_the_lock = format!("{} minutes ago", REFRESH_WINDOW.as_secs() / 60 * 2);
     // reads what the last run wrote and clears it, so a skipped run reads empty
     let take = || {
         let written = std::fs::read_to_string(pts.join("0")).unwrap();
@@ -257,32 +265,54 @@ fn test_pty_warning_command_warns_once_for_many_connections() {
     run();
     assert_eq!(take(), "", "a second connection does not warn again");
 
-    let old = std::process::Command::new("touch")
-        .args(["-d", &older_than_the_lock])
-        .arg(&lock)
-        .status()
-        .unwrap();
-    assert!(old.success());
+    std::fs::write(&lock, "0\n").unwrap();
     run();
     assert_eq!(
         take(),
         "hi",
-        "a lock from an earlier warning does not block the next"
+        "a stamp from an earlier warning does not block the next"
     );
 
-    // rmdir fails on a non-empty folder, so this old lock cannot be removed
-    std::fs::write(lock.join("stuck"), "").unwrap();
-    let old = std::process::Command::new("touch")
-        .args(["-d", &older_than_the_lock])
-        .arg(&lock)
-        .status()
-        .unwrap();
-    assert!(old.success());
+    std::fs::write(&lock, "garbage\n").unwrap();
+    run();
+    assert_eq!(take(), "hi", "an unreadable stamp does not silence the warning");
+
+    // a folder cannot be opened for writing, so it cannot be locked
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
     run();
     assert_eq!(
         take(),
         "hi",
-        "an old lock that cannot be removed does not silence the warning"
+        "a lock that cannot be opened does not silence the warning"
     );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn test_pty_warning_command_warns_without_tmux() {
+    let dir = std::env::temp_dir().join(format!("pty-no-tmux-{}", std::process::id()));
+    let pts = dir.join("pts");
+    std::fs::create_dir_all(&pts).unwrap();
+    std::fs::write(pts.join("0"), "").unwrap();
+    // a tmux that fails like a missing one, ahead of any real tmux on PATH
+    let tmux = dir.join("tmux");
+    std::fs::write(&tmux, "#!/bin/sh\necho 'tmux: not found' >&2\nexit 127\n").unwrap();
+    std::process::Command::new("chmod")
+        .arg("+x")
+        .arg(&tmux)
+        .status()
+        .unwrap();
+    let command = pty_warning_command("hi")
+        .replace("/dev/pts", pts.to_str().unwrap())
+        .replace(WARNED_LOCK, dir.join("warned").to_str().unwrap());
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    let status = std::process::Command::new("sh")
+        .args(["-c", &format!("{command}\nwait")])
+        .env("PATH", path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(std::fs::read_to_string(pts.join("0")).unwrap(), "hi");
     std::fs::remove_dir_all(&dir).unwrap();
 }
