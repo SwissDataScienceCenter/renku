@@ -825,6 +825,8 @@ amalthea-sessions:
     clusterWide: false
   deployCrd: true
   controllerManager:
+    podLabels:
+      renku.io/kubeapi-access: "true"
     manager:
       resources:
         requests:

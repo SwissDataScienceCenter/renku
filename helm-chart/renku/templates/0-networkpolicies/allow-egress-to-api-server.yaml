@@ -48,22 +48,6 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: allow-amalthea-egress-to-apiserver
-  labels:
-    {{- include "netpol.labels" . | nindent 4 }}
-spec:
-  podSelector:
-    matchLabels:
-      app.kubernetes.io/name: amalthea-sessions
-      control-plane: controller-manager
-  policyTypes:
-    - Egress
-  egress:
-    {{- include "kubeapiEgress" . }}
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
   name: allow-cnpg-to-apiserver
   labels:
     {{- include "netpol.labels" . | nindent 4 }}
