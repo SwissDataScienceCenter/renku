@@ -1,6 +1,7 @@
 use crate::activity::{InputTimes, REFRESH_WINDOW, RefreshResult};
 use crate::data_services::{SessionClient, SessionError, SessionStatus};
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -166,20 +167,21 @@ async fn timer_loop<C: SessionClient, A: SessionAlerts>(
                 None => std::future::pending().await, // never fires
             }
         };
-        // Macro to avoid the repetition of this code after every session refresh with the API.
-        // Used to reset the alarms or cancel the timer if the session is gone.
-        macro_rules! handle_refresh_result {
-            ($result:expr) => {
-                match $result {
-                    Some(RefreshResult::SessionGone) => return,
-                    Some(RefreshResult::Ok) => {
-                        warn_at = None;
-                        close_at = None;
-                        continue;
-                    }
-                    Some(RefreshResult::Failed) | None => {}
+        // When handle refresh returns None it means do nothing.
+        fn handle_refresh(
+            warn_at: &mut Option<Instant>,
+            close_at: &mut Option<Instant>,
+            res: Option<RefreshResult>,
+        ) -> Option<ControlFlow<()>> {
+            match res {
+                Some(RefreshResult::SessionGone) => Some(ControlFlow::Break(())),
+                Some(RefreshResult::Ok) => {
+                    *warn_at = None;
+                    *close_at = None;
+                    Some(ControlFlow::Continue(()))
                 }
-            };
+                Some(RefreshResult::Failed) | None => None,
+            }
         }
         tokio::select! {
             biased;
@@ -188,7 +190,16 @@ async fn timer_loop<C: SessionClient, A: SessionAlerts>(
                 log::trace!("Input on session {session}");
                 let now = Instant::now();
                 input_times.new_input(now);
-                handle_refresh_result!(input_times.debounced_maybe_report_to_api(&*client, session, None).await);
+                // handle_refresh_result!(input_times.debounced_maybe_report_to_api(&*client, session, None).await);
+                match handle_refresh(
+                    &mut warn_at,
+                    &mut close_at,
+                    input_times.debounced_maybe_report_to_api(&*client, session, None).await,
+                ) {
+                    Some(ControlFlow::Break(())) => break,
+                    Some(ControlFlow::Continue(())) => continue,
+                    None => {}
+                }
             },
             _ = tick.tick() => {
                 // periodic sync with the data services API
@@ -210,7 +221,15 @@ async fn timer_loop<C: SessionClient, A: SessionAlerts>(
                     log_if_too_short_idle_threshold(session, hibernates_at, last_interaction);
                     check_short_idle_threshold = true;
                 }
-                handle_refresh_result!(input_times.maybe_report_to_api(&*client, session, last_interaction).await);
+                match handle_refresh(
+                    &mut warn_at,
+                    &mut close_at,
+                    input_times.maybe_report_to_api(&*client, session, last_interaction).await,
+                ) {
+                    Some(ControlFlow::Break(())) => break,
+                    Some(ControlFlow::Continue(())) => continue,
+                    None => {}
+                }
                 match hibernates_at {
                     Some(hibernates_at) => {
                         log::info!(
@@ -248,7 +267,15 @@ async fn timer_loop<C: SessionClient, A: SessionAlerts>(
                     }
                     Status::Running { will_hibernate_at, last_interaction } => (will_hibernate_at, last_interaction),
                 };
-                handle_refresh_result!(input_times.maybe_report_to_api(&*client, session, last_interaction).await);
+                match handle_refresh(
+                    &mut warn_at,
+                    &mut close_at,
+                    input_times.maybe_report_to_api(&*client, session, last_interaction).await,
+                ) {
+                    Some(ControlFlow::Break(())) => break,
+                    Some(ControlFlow::Continue(())) => continue,
+                    None => {}
+                }
                 let Some(hibernates_at) = hibernates_at else {
                     log::debug!("Session {session} is no longer idle at the close alarm; alarms cleared");
                     warn_at = None;
@@ -298,7 +325,15 @@ async fn timer_loop<C: SessionClient, A: SessionAlerts>(
                     }
                     Status::Running { will_hibernate_at, last_interaction } => (will_hibernate_at, last_interaction),
                 };
-                handle_refresh_result!(input_times.maybe_report_to_api(&*client, session, last_interaction).await);
+                match handle_refresh(
+                    &mut warn_at,
+                    &mut close_at,
+                    input_times.maybe_report_to_api(&*client, session, last_interaction).await,
+                ) {
+                    Some(ControlFlow::Break(())) => break,
+                    Some(ControlFlow::Continue(())) => continue,
+                    None => {}
+                }
                 let Some(hibernates_at) = hibernates_at else {
                     log::debug!("Session {session} is no longer idle at the warn alarm; alarms cleared");
                     warn_at = None;

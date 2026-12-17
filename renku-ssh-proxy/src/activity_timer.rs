@@ -271,7 +271,11 @@ fn test_pty_warning_command_warns_once_for_many_connections() {
 
     std::fs::write(&lock, "garbage\n").unwrap();
     run();
-    assert_eq!(take(), "hi", "an unreadable stamp does not silence the warning");
+    assert_eq!(
+        take(),
+        "hi",
+        "an unreadable stamp does not silence the warning"
+    );
 
     // a folder cannot be opened for writing, so it cannot be locked
     std::fs::remove_file(&lock).unwrap();
