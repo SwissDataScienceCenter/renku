@@ -226,7 +226,7 @@ spec:
     - Ingress
   ingress:
     - from:
-        # Only allow ingress to secrets storage from notebooks, data services and the ssh-proxy
+        # Only allow ingress to secrets storage from notebooks and data services
         - podSelector:
             matchLabels:
               app: {{ template "renku.notebooks.name" . }}
@@ -234,10 +234,6 @@ spec:
         - podSelector:
             matchLabels:
               app: renku-data-service
-              release: {{ .Release.Name }}
-        - podSelector:
-            matchLabels:
-              app: renku-ssh-proxy
               release: {{ .Release.Name }}
       ports:
         - protocol: TCP
@@ -750,15 +746,17 @@ spec:
     {{- with .Values.networkPolicies.sshProxy.egress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
+    {{- if and .Values.keycloak.install (not .Values.sshProxy.keycloak.url) }}
     - to:
-        # Access needed to authorize sessions (internal secret service).
+        # The bundled Keycloak, reached on its internal service.
         - podSelector:
             matchLabels:
-              app: renku-secrets-storage
-              release: {{ .Release.Name }}
+              app: keycloak
+              app.kubernetes.io/instance: {{ include "keycloak.fullname" . }}
       ports:
         - protocol: TCP
-          port: http
+          port: 8080
+    {{- end }}
     - to:
         # Access to the SSH port of user sessions.
         - podSelector:
@@ -770,5 +768,38 @@ spec:
         - protocol: TCP
           # ssh sessions listen on Session.Port (data-services BUILD_PORT = 8888)
           port: 8888
+    - to:
+        - podSelector:
+            matchLabels:
+              app: renku-data-service
+              release: {{ .Release.Name }}
+      ports:
+        - protocol: TCP
+          port: http
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ingress-to-data-service-from-ssh-proxy
+  labels:
+    app: {{ template "renku.name" . }}
+    chart: {{ template "renku.chart" . }}
+    release: {{ .Release.Name }}
+    heritage: {{ .Release.Service }}
+spec:
+  podSelector:
+    matchLabels:
+      app: renku-data-service
+      release: {{ .Release.Name }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: renku-ssh-proxy
+              release: {{ .Release.Name }}
+      ports:
+        - protocol: TCP
+          port: http
 {{- end }}
-
