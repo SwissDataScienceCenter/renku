@@ -298,21 +298,21 @@ spec:
             {{- include "certificates.volumeMounts.system" . | nindent 12 }}
           livenessProbe:
             httpGet:
-              path: /api/data/version
+              path: /readyz
               port: http
             initialDelaySeconds: 10
             periodSeconds: 10
             failureThreshold: 6
           readinessProbe:
             httpGet:
-              path: /api/data/version
+              path: /readyz
               port: http
             initialDelaySeconds: 10
             periodSeconds: 2
             failureThreshold: 2
           startupProbe:
             httpGet:
-              path: /api/data/version
+              path: /readyz
               port: http
             periodSeconds: 5
             failureThreshold: 60
