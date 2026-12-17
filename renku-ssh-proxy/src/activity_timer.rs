@@ -119,10 +119,6 @@ impl ActivityTimer {
         self.connection.cancel();
     }
 
-    pub(crate) fn is_started(&self) -> bool {
-        self.timer_started.load(Ordering::Relaxed)
-    }
-
     pub(crate) fn touch(&self) {
         self.activity_notify.notify_one();
     }

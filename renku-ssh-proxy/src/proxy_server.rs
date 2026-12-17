@@ -195,25 +195,20 @@ impl ProxyHandler {
         }
     }
 
-    async fn start_timer(&mut self, session: &mut server::Session) {
+    /// The warning about hibernation is written from inside the session,
+    /// so the timer needs `upstream`, a connection all the way to the session.
+    fn start_timer(
+        &self,
+        session: &mut server::Session,
+        upstream: &Arc<client::Handle<TargetHandler>>,
+    ) {
         let Some(session_name) = self.session_name.clone() else {
             return;
         };
         let Some(timer) = self.activity_timer.clone() else {
             return;
         };
-        if timer.is_started() {
-            return;
-        }
-        // The warning is written from inside the session, so the timer needs the upstream link.
-        let upstream = match self.connect_target().await {
-            Ok(upstream) => upstream,
-            Err(err) => {
-                log::warn!("Not starting the idle timer for {session_name}: {err:#}");
-                return;
-            }
-        };
-        timer.start_timer(session, session_name, self.client.clone(), upstream);
+        timer.start_timer(session, session_name, self.client.clone(), upstream.clone());
     }
 
     fn touch(&self) {
@@ -358,10 +353,10 @@ impl server::Handler for ProxyHandler {
         reply: server::ChannelOpenHandle,
         session: &mut server::Session,
     ) -> Result<()> {
-        self.start_timer(session).await;
         log::debug!("Entering channel_open_session");
         let client_id = channel.id();
         let upstream = self.connect_target().await?;
+        self.start_timer(session, &upstream);
         let up_channel = upstream.channel_open_session().await?;
         let (tx, rx) = mpsc::channel::<SshMsg>(64);
         self.channels.insert(client_id, tx);
@@ -520,7 +515,6 @@ impl server::Handler for ProxyHandler {
         reply: server::ChannelOpenHandle,
         session: &mut server::Session,
     ) -> Result<()> {
-        self.start_timer(session).await;
         if ProxyHandler::is_allowed_forward_target(host_to_connect) {
             let client_id = channel.id();
             log::debug!(
@@ -530,6 +524,7 @@ impl server::Handler for ProxyHandler {
                 port_to_connect
             );
             let upstream = self.connect_target().await?;
+            self.start_timer(session, &upstream);
             let up_channel_r = upstream
                 .channel_open_direct_tcpip(
                     host_to_connect,
