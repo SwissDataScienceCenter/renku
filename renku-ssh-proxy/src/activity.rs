@@ -1,32 +1,126 @@
 use std::time::Duration;
-
 use tokio::time::Instant;
+
+use crate::data_services::{SessionClient, SessionError};
 
 pub(crate) const REFRESH_WINDOW: Duration = Duration::from_secs(5 * 60);
 
-/// Client input on one connection. Counts as presence: data on any channel,
-/// `pty_request` and `shell_request`. Never counts: `exec_request`,
-/// `subsystem_request`, `channel_open_session`, `channel_open_direct_tcpip`,
-/// `window_change_request`, `signal`, output, EOF/close and keepalives.
-///
-/// The call sites cannot be unit-tested (`server::Session` has no public
-/// constructor), so this list is the contract.
-#[derive(Debug, Default)]
-pub(crate) struct Activity {
-    last_input: Option<Instant>,
+/// Renku only accepts "now" from the proxy, so a late report overstates how recent the input
+/// was. Input this old is dropped instead, e.g. after a long API outage.
+const MAX_UNREPORTED_INPUT_AGE: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Debug)]
+pub(crate) enum RefreshResult {
+    Ok,
+    SessionGone,
+    Failed,
 }
 
-impl Activity {
-    pub(crate) fn touch(&mut self) {
-        self.last_input = Some(Instant::now());
+/// What the timer tracks about user input to decide when to report it to Renku: when input
+/// happened and whether Renku knows about it, never the input itself.
+#[derive(Default)]
+pub(crate) struct InputTimes {
+    /// When we last received user input through the SSH connection.
+    last_input: Option<Instant>,
+    /// Whether `last_input` is newer than anything Renku API knows about. Cleared when the
+    /// proxy reports it, or when Renku already has a later interaction from somewhere else
+    /// (another connection, the Renku UI).
+    has_unreported_input: bool,
+    /// When the proxy last sent a report to Renku, whether it succeeded or not.
+    last_report_sent_at: Option<Instant>,
+}
+
+impl InputTimes {
+    /// New input was received from the user on the SSH connection.
+    pub fn new_input(&mut self, occurred_at: Instant) {
+        self.last_input = Some(occurred_at);
+        self.has_unreported_input = true;
     }
 
-    pub(crate) fn is_active(&self, window: Duration) -> bool {
-        self.last_input.is_some_and(|at| at.elapsed() < window)
+    ///Sends the last interaction to the Renku API via the client.
+    async fn report_to_api<C: SessionClient>(client: &C, session: &str) -> RefreshResult {
+        match client.touch_session(session).await {
+            Ok(()) => {
+                log::debug!("Touched the session for {session}");
+                RefreshResult::Ok
+            }
+            Err(SessionError::SessionGone) => {
+                log::info!("Session {session} is gone; stopping the timer");
+                RefreshResult::SessionGone
+            }
+            Err(SessionError::Failed(err)) => {
+                log::warn!("Could not touch the session for {session}: {err:#}");
+                RefreshResult::Failed
+            }
+        }
     }
 
-    pub(crate) fn idle_at(&self, window: Duration) -> Option<Instant> {
-        self.last_input.map(|at| at + window)
+    /// Reports the last input, as "now", if Renku does not know about it yet.
+    /// Returns None when nothing was sent: there was no unreported input, the input is older
+    /// than `MAX_UNREPORTED_INPUT_AGE`, or Renku's own last interaction (`renku_last_interaction`)
+    /// is at least as recent. In the last case reporting "now" would only extend the session for
+    /// input Renku has already accounted for.
+    /// Pass None for `renku_last_interaction` when it is not known.
+    pub async fn maybe_report_to_api<C: SessionClient>(
+        &mut self,
+        client: &C,
+        session: &str,
+        renku_last_interaction: Option<Instant>,
+    ) -> Option<RefreshResult> {
+        if !self.has_unreported_input {
+            log::trace!("No unreported input on session {session}");
+            return None;
+        }
+        let input_at = self.last_input?;
+        let now = Instant::now();
+        let age = now.saturating_duration_since(input_at);
+        if age > MAX_UNREPORTED_INPUT_AGE {
+            log::info!(
+                "Dropping input from {age:?} ago on session {session}: older than {MAX_UNREPORTED_INPUT_AGE:?}"
+            );
+            self.has_unreported_input = false;
+            return None;
+        }
+        if renku_last_interaction.is_some_and(|renku_at| renku_at >= input_at) {
+            log::debug!(
+                "Renku already has a later interaction for session {session}; not reporting input from {:?} ago",
+                now.saturating_duration_since(input_at),
+            );
+            self.has_unreported_input = false;
+            return None;
+        }
+        log::debug!(
+            "Reporting input from {:?} ago on session {session}",
+            now.saturating_duration_since(input_at),
+        );
+        self.last_report_sent_at = Some(now);
+        let result = InputTimes::report_to_api(client, session).await;
+        if let RefreshResult::Ok = result {
+            self.has_unreported_input = false;
+        }
+        Some(result)
+    }
+
+    /// Same as maybe_report_to_api except it will send at most one request per REFRESH_WINDOW to
+    /// the Renku API.
+    pub async fn debounced_maybe_report_to_api<C: SessionClient>(
+        &mut self,
+        client: &C,
+        session: &str,
+        renku_last_interaction: Option<Instant>,
+    ) -> Option<RefreshResult> {
+        let now = Instant::now();
+        if !self
+            .last_report_sent_at
+            .is_none_or(|sent_at| now - sent_at >= REFRESH_WINDOW)
+        {
+            log::trace!(
+                "Not reporting input on session {session}: last report was under {REFRESH_WINDOW:?} ago"
+            );
+            return None;
+        }
+        self.maybe_report_to_api(client, session, renku_last_interaction)
+            .await
     }
 }
 
@@ -52,46 +146,6 @@ pub(crate) fn is_terminal_reply(data: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-
-    #[tokio::test(start_paused = true)]
-    async fn test_window_boundary() {
-        let mut activity = Activity::default();
-        assert!(!activity.is_active(REFRESH_WINDOW), "no input is inactive");
-        activity.touch();
-        assert!(activity.is_active(REFRESH_WINDOW));
-        tokio::time::advance(REFRESH_WINDOW - Duration::from_secs(1)).await;
-        assert!(activity.is_active(REFRESH_WINDOW));
-        tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(
-            !activity.is_active(REFRESH_WINDOW),
-            "exactly one window old is inactive"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_touch_only_records() {
-        let mut activity = Activity::default();
-        activity.touch();
-        assert!(activity.is_active(REFRESH_WINDOW), "input opens the window");
-        tokio::time::advance(REFRESH_WINDOW).await;
-        assert!(
-            !activity.is_active(REFRESH_WINDOW),
-            "a window later it is closed"
-        );
-        activity.touch();
-        assert!(activity.is_active(REFRESH_WINDOW), "input reopens it");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_idle_at_is_one_window_after_the_input() {
-        let mut activity = Activity::default();
-        assert_eq!(activity.idle_at(REFRESH_WINDOW), None, "never touched");
-        activity.touch();
-        let idle_at = activity.idle_at(REFRESH_WINDOW).unwrap();
-        tokio::time::advance(REFRESH_WINDOW).await;
-        assert_eq!(tokio::time::Instant::now(), idle_at);
-    }
 
     #[test]
     fn test_terminal_replies_are_not_input() {

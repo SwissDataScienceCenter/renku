@@ -1,5 +1,3 @@
-#[cfg(test)]
-use crate::activity::REFRESH_WINDOW;
 use std::collections::HashMap;
 use std::sync::Arc;
 #[cfg(test)]
@@ -50,7 +48,7 @@ pub struct Target {
     pub auth_key: Option<SessionAuthKey>,
 }
 
-struct TargetHandler {
+pub(crate) struct TargetHandler {
     expected_host_key: Option<PublicKey>,
 }
 
@@ -151,6 +149,7 @@ impl server::Server for ProxyServer {
             activity_timer: self.idle_check.then(|| Arc::new(ActivityTimer::new())),
             session_name: None,
             authorized_keys: self.authorized_keys.clone(),
+            auth_attempted: false,
         }
     }
 
@@ -183,6 +182,9 @@ pub struct ProxyHandler {
     activity_timer: Option<Arc<ActivityTimer>>,
     session_name: Option<String>,
     authorized_keys: Option<Arc<AuthorizedKeys>>,
+    /// Whether the client got as far as SSH authentication. Kubelet TCP probes connect and close
+    /// without ever doing so; this keeps them out of the debug logs.
+    auth_attempted: bool,
 }
 
 impl ProxyHandler {
@@ -193,30 +195,25 @@ impl ProxyHandler {
         }
     }
 
-    fn start_timer(&mut self, session: &mut server::Session) {
-        let Some(session_name) = &self.session_name else {
+    /// The warning about hibernation is written from inside the session,
+    /// so the timer needs `upstream`, a connection all the way to the session.
+    fn start_timer(
+        &self,
+        session: &mut server::Session,
+        upstream: &Arc<client::Handle<TargetHandler>>,
+    ) {
+        let Some(session_name) = self.session_name.clone() else {
             return;
         };
-        if let Some(timer) = &self.activity_timer {
-            timer.start_timer(session, session_name.clone(), self.client.clone());
-        }
+        let Some(timer) = self.activity_timer.clone() else {
+            return;
+        };
+        timer.start_timer(session, session_name, self.client.clone(), upstream.clone());
     }
 
     fn touch(&self) {
         if let Some(timer) = &self.activity_timer {
             timer.touch();
-        }
-    }
-
-    fn remember_shell(&self, channel: ChannelId) {
-        if let Some(timer) = &self.activity_timer {
-            timer.remember_shell(channel);
-        }
-    }
-
-    fn forget_shell(&self, channel: ChannelId) {
-        if let Some(timer) = &self.activity_timer {
-            timer.forget_shell(channel);
         }
     }
 
@@ -306,6 +303,7 @@ impl server::Handler for ProxyHandler {
         user: &str,
         verified: server::VerifiedPublicKey<'_>,
     ) -> Result<server::Auth> {
+        self.auth_attempted = true;
         let public_key = verified.public_key;
         if self.target.is_none() || user.trim().is_empty() {
             log::warn!("No target host set!");
@@ -355,10 +353,10 @@ impl server::Handler for ProxyHandler {
         reply: server::ChannelOpenHandle,
         session: &mut server::Session,
     ) -> Result<()> {
-        self.start_timer(session);
         log::debug!("Entering channel_open_session");
         let client_id = channel.id();
         let upstream = self.connect_target().await?;
+        self.start_timer(session, &upstream);
         let up_channel = upstream.channel_open_session().await?;
         let (tx, rx) = mpsc::channel::<SshMsg>(64);
         self.channels.insert(client_id, tx);
@@ -385,7 +383,8 @@ impl server::Handler for ProxyHandler {
         if !reply {
             self.touch();
         }
-        log::debug!("Sending data... {} bytes, reply={}", data.len(), reply);
+        // The log below will trigger for every key press and if left is really chatty.
+        log::trace!("Sending data... {} bytes, reply={}", data.len(), reply);
         self.forward(&channel, SshMsg::Data(data.to_vec())).await
     }
 
@@ -396,7 +395,6 @@ impl server::Handler for ProxyHandler {
     ) -> Result<(), Self::Error> {
         self.touch();
         log::debug!("Requesting shell...");
-        self.remember_shell(channel);
         let _ = self.forward(&channel, SshMsg::Shell).await;
         session.channel_success(channel)?;
         Ok(())
@@ -408,7 +406,6 @@ impl server::Handler for ProxyHandler {
         _session: &mut server::Session,
     ) -> Result<()> {
         log::debug!("Sending eof...");
-        self.forget_shell(channel);
         self.forward(&channel, SshMsg::Eof).await
     }
 
@@ -419,7 +416,6 @@ impl server::Handler for ProxyHandler {
     ) -> Result<()> {
         log::debug!("Remove channel {} on channel_close...", channel);
         self.channels.remove(&channel);
-        self.forget_shell(channel);
         Ok(())
     }
 
@@ -458,7 +454,6 @@ impl server::Handler for ProxyHandler {
     ) -> Result<()> {
         self.touch();
         log::debug!("Sending pty request...");
-        self.remember_shell(channel);
         self.forward(
             &channel,
             SshMsg::Pty {
@@ -520,7 +515,6 @@ impl server::Handler for ProxyHandler {
         reply: server::ChannelOpenHandle,
         session: &mut server::Session,
     ) -> Result<()> {
-        self.start_timer(session);
         if ProxyHandler::is_allowed_forward_target(host_to_connect) {
             let client_id = channel.id();
             log::debug!(
@@ -530,6 +524,7 @@ impl server::Handler for ProxyHandler {
                 port_to_connect
             );
             let upstream = self.connect_target().await?;
+            self.start_timer(session, &upstream);
             let up_channel_r = upstream
                 .channel_open_direct_tcpip(
                     host_to_connect,
@@ -665,7 +660,12 @@ async fn proxy_channel(
 
 impl Drop for ProxyHandler {
     fn drop(&mut self) {
-        log::trace!("Closing client. Clear all channels");
+        if self.auth_attempted {
+            let session = self.session_name.as_deref().unwrap_or("<none>");
+            log::debug!("Closing the connection to session {session}. Clear all channels");
+        } else {
+            log::trace!("Closing a connection that never authenticated (likely a health probe)");
+        }
         if let Some(timer) = &self.activity_timer {
             timer.shutdown();
         }
@@ -748,63 +748,37 @@ fn test_handler() -> ProxyServer {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_touch_signals_only_after_the_window() {
+async fn test_every_touch_signals_the_timer() {
+    // Throttling touches to one per window is the timer's job, not the handler's.
     let mut template = test_handler();
     let handler = template.new_client(None);
     let timer = handler.activity_timer.as_ref().unwrap();
-
-    assert!(!timer.is_active(REFRESH_WINDOW), "no input yet");
-
-    timer.touch();
-    assert!(timer.is_active(REFRESH_WINDOW));
+    handler.touch();
     tokio::time::timeout(Duration::from_millis(50), timer.notified())
         .await
-        .expect("opening the window signals");
-    timer.touch();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), timer.notified())
-            .await
-            .is_err(),
-        "input inside the window does not signal"
-    );
-    tokio::time::advance(REFRESH_WINDOW).await;
-    assert!(!timer.is_active(REFRESH_WINDOW));
-
-    timer.touch();
+        .expect("the first input signals");
+    handler.touch();
     tokio::time::timeout(Duration::from_millis(50), timer.notified())
         .await
-        .expect("input after the window signals again");
+        .expect("input inside the window signals too");
 }
 
 #[tokio::test(start_paused = true)]
 async fn test_connections_do_not_share_activity() {
     let mut template = test_handler();
     let first = template.new_client(None);
-    let first_timer = first.activity_timer.as_ref().unwrap();
+    let first_timer = Arc::clone(first.activity_timer.as_ref().unwrap());
     let second = template.new_client(None);
     let second_timer = second.activity_timer.as_ref().unwrap();
-    assert!(!Arc::ptr_eq(first_timer, second_timer));
-
-    assert!(!first_timer.is_active(REFRESH_WINDOW));
-    assert!(!second_timer.is_active(REFRESH_WINDOW));
-
-    first_timer.touch();
+    assert!(!Arc::ptr_eq(&first_timer, second_timer));
+    first.touch();
     tokio::time::timeout(Duration::from_millis(50), first_timer.notified())
         .await
         .expect("the first connection signals");
-    assert!(
-        first_timer.is_active(REFRESH_WINDOW),
-        "the first connection has its own window"
-    );
-    assert!(
-        !second_timer.is_active(REFRESH_WINDOW),
-        "the second connection starts closed"
-    );
-    second_timer.touch();
+    second.touch();
     tokio::time::timeout(Duration::from_millis(50), second_timer.notified())
         .await
         .expect("the second connection starts its own window");
-
     drop(first);
     assert!(
         second_timer.is_alive(),
@@ -819,7 +793,4 @@ async fn test_drop_marks_the_connection_dead() {
     let timer = Arc::clone(handler.activity_timer.as_ref().unwrap());
     drop(handler);
     assert!(!timer.is_alive());
-    tokio::time::timeout(Duration::from_millis(100), timer.notified())
-        .await
-        .expect("drop wakes the refresh task");
 }
