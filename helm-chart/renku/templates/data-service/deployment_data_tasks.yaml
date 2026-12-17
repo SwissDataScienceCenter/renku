@@ -38,6 +38,7 @@ spec:
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           env:
+            {{- with include "renku.proxy.env" . }}{{ . | nindent 12 }}{{ end }}
             - name: ENABLE_RESOURCE_REQUEST_TRACKING
               value: {{ .Values.dataService.dataTasks.enableResourceRequestTracking | quote }}
             - name: TCP_PORT
@@ -117,6 +118,9 @@ spec:
                   key: SPICEDB_GRPC_PRESHARED_KEY
             - name: AUTHZ_DB_GRPC_PORT
               value: "50051"
+            # Without the ClusterRole for priority classes, sessions in pools without a quota get no priority class.
+            - name: NB_SESSIONS__DEFAULT_PRIORITY_CLASS_ENABLED
+              value: {{ .Values.dataService.rbac.enableResourcePool | toString | quote }}
             - name: NB_SESSIONS__PLACEHOLDER_PRIORITY_CLASS
               value: {{ if .Values.dataService.capacityReservation.createPriorityClass }}
                 {{- printf "%s-capacity-placeholder" (include "renku.fullname" . | trunc 42 | trimSuffix "-") | quote }}

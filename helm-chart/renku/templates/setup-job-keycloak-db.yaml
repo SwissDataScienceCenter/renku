@@ -1,4 +1,4 @@
-{{- if .Values.keycloakx.enabled }}
+{{- if .Values.keycloak.install }}
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -28,6 +28,7 @@ spec:
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           env:
+            {{- with include "renku.proxy.env" . }}{{ . | nindent 12 }}{{ end }}
             {{- include "renku.pgAdminEnv" . | nindent 12 }}
             - name: KEYCLOAK_DB_USERNAME
               value: {{ .Values.global.keycloak.postgresUser | quote }}
