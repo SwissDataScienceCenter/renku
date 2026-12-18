@@ -55,11 +55,28 @@ Most information related to upgrading from one chart version to another is cover
 in the `values changelog file <https://github.com/SwissDataScienceCenter/renku/blob/master/helm-chart/values.yaml.changelog.md>`_.
 For upgrades that require some steps other than modifying the values files to be executed, we add some instructions here.
 
+Upgrading to 2.27.0
+*******************
+
+This version contains an update that changes the labels of multiple objects as
+part of the hardening of the NetworkPolicies. More specifically, these changes
+involve multiple spec selectors in deployments which is in an immutable field.
+
+The following deployments must be deleted prior to applying this update:
+
+- renku-authz
+- renku-data-service
+- renku-data-tasks
+- renku-k8s-watcher
+- renku-gateway
+- renku-secrets-storage
+
 Upgrading to 2.25.0
 *******************
+
 In this version, Renku retires the bundled Keycloak that came with the Renku Helm chart.
 Going forward, if requested, Renku can deploy the Keycloak custom resource (CR) via the `Keycloak Operator
-<https://www.keycloak.org/operator/installation>`_. 
+<https://www.keycloak.org/operator/installation>`_.
 The Keycloak operator is **not** part of this chart, if you want to use this option install it before upgrading.
 Alternatively, you can install Keycloak yourself whichever way you want. However in both cases the Keycloak
 version you will deploy has to be the same or newer than what you are currently using in Renku.
@@ -73,7 +90,8 @@ Removed legacy bitnami ``postgresql`` subchart. The chart refuses to render with
 Upgrading removes the old StatefulSet, Service and the ``<release>-postgresql`` secret. The PVC holding the legacy postgresql is untouched. The cleanup is left responsibility of the administrators.
 
 Upgrading to 2.23.0
-*************************
+*******************
+
 This version deprecates bitnami ``postgresql`` (version ``14.2.4``).
 The proposed migration path is with `CloudNativePG <https://cloudnative-pg.io/>`_,
 but any external postgres can be used.
@@ -96,7 +114,7 @@ deleted while you move it. It is removed entirely in the next version, so migrat
 that use it before proceeding.
 
 Data migration
-+++++++++++++++
+++++++++++++++
 
 There are two ways of migrating the data from the old bitnami instance+volume to the new CNPG Cluster.
 Both need the old instance still running.

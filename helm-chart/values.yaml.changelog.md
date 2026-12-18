@@ -5,6 +5,11 @@ For changes that require manual steps other than changing values, please check o
 Please follow this convention when adding a new row
 * `<type: NEW|EDIT|DELETE> - *<resource name>*: <details>`
 
+## Upgrading to Renku 2.27.0
+
+* NEW `networkPolicies.hardened`: it is now possible to configure whether Renku's network policy uses the hardened mode (default since this version) meaning that the deployment uses a default deny all ingress and egress policy or the non-hardened mode (which matches current behavior) that is a deny all ingress only.
+* New `networkPolicies.build.egress`: extra egress rules that will be added to the ones allowing external communication. They will be useful for example to access a harbor instance hosted in the same cluster through an ingress controller.
+
 ## Upgrading to Renku 2.26.0
 
 * DELETE `dataService.projectStorage`: project storage is now handled by admin users by creating storage flavors,
@@ -29,7 +34,7 @@ subchart. This will delete keycloak deployed via the subchart and may result in 
 * NEW `keycloak.extraSpec`, deep merged into the `Keycloak` resource spec.
 * NEW `keycloak.themeImage`, replaces the `theme-provider` init container that used to be spelled
 out in `keycloakx.extraInitContainers`.
-* DELETE `keycloakx.securityContext` and `keycloakx.podSecurityContext`. Keycloak now uses 
+* DELETE `keycloakx.securityContext` and `keycloakx.podSecurityContext`. Keycloak now uses
 the chart-wide `securityContext`.
 * EDIT `keycloakx.createDemoUser` and `keycloakx.initRealm` move to `keycloak.*`.
 * DELETE `keycloakx.test`, it was only read by the subchart's helm test.
