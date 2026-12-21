@@ -992,6 +992,13 @@ notebooks:
     # sessions, so that can't be configured.
     hibernatedSecondsThreshold:
       registered: 259200 # 72 hours
+    # How long a session can be in a failed state before it is hibernated.
+    # A value of zero means failed sessions are never hibernated automatically.
+    # The data service uses this `registered` value for all sessions (anonymous
+    # sessions and jobs too), so there is no `anonymous` key. Anonymous sessions
+    # are deleted right after hibernation.
+    failedSecondsThreshold:
+      registered: 0
     maxAgeSecondsThreshold:
       anonymous: 0 # do not cull sessions solely based on age (use activity)
       registered: 0 # do not cull sessions solely based on age (use activity)
