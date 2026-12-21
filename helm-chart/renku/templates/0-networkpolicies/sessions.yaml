@@ -49,7 +49,7 @@ spec:
         operator: In
         values:
           - renku-data-service
-          - keycloakx
+          - keycloak
           - {{ template "gateway.name" . }}
   policyTypes:
     - Ingress
