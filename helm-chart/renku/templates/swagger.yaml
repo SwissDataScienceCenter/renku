@@ -15,7 +15,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: {{ include "renku.name" . }}-swagger
-        app.kubernetes.io/instance: {{ .Release.Name }}
+        {{ include "renku.labels" . | nindent 8 }}
         renku.io/ingress-access: "true"
     spec:
       containers:
