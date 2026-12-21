@@ -4,7 +4,7 @@
 {{- define "kubeapiEgress" }}
 {{- $kubeapiEndpointSlice := lookup "discovery.k8s.io/v1" "EndpointSlice" "default" "kubernetes" }}
 {{- $kubeapiService := lookup "v1" "Service" "default" "kubernetes" }}
-    # Allow access to kebernetes service
+    # Allow access to kubernetes service
     - to:
         {{- range $kubeapiService.spec.clusterIPs }}
         - ipBlock:
@@ -15,7 +15,7 @@
         - protocol: {{ .protocol }}
           port: {{ .port }}
         {{- end }}
-    # Allow access to kebernetes service endpoints
+    # Allow access to kubernetes service endpoints
     {{- range $kubeapiEndpointSlice.endpoints }}
     - to:
         {{- range .addresses }}
@@ -44,6 +44,7 @@ spec:
     - Egress
   egress:
     {{- include "kubeapiEgress" . }}
+{{- if not .Values.global.externalServices.postgresql.enabled }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -59,6 +60,7 @@ spec:
     - Egress
   egress:
     {{- include "kubeapiEgress" . }}
+{{- end }}
 {{- if index .Values.global "csi-rclone" "install" }}
 ---
 apiVersion: networking.k8s.io/v1
