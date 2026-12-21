@@ -53,7 +53,7 @@ gateway:
   replicaCount: 1
 global:
   anonymousSessions:
-    enabled: true
+    enabled: false
   certificates:
     image:
       repository: harbor.dev.renku.ch/dockerhub_cache/renku/certificates
