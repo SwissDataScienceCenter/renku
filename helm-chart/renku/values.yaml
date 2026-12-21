@@ -229,8 +229,11 @@ networkPolicies:
   ## List of namespaces that should be allowed all ingress to all services
   allowAllIngressFromNamespaces: []
   sshProxy:
-    ## Egress rules for the SSH proxy. The proxy additionally reaches data-services
-    ## and sessions (same namespace) via rules hardcoded in the chart.
+    ## Egress rules for the SSH proxy. The default allows DNS and traffic leaving the
+    ## cluster (the public Keycloak URL and the SSH proxies of remote clusters), while
+    ## blocking access to private IP ranges. The chart always adds egress to data-services,
+    ## to sessions in this namespace and, with `keycloak.install`, to the bundled Keycloak. Anything else specific to your cluster, such as
+    ## the examples below, has to be added here.
     egress:
       - to:
           # DNS resolution
@@ -245,6 +248,43 @@ networkPolicies:
             protocol: UDP
           - port: 53
             protocol: TCP
+      - to:
+          # Allow access to anything outside the cluster. Link-local is excluded because
+          # this pod is internet-facing and must not reach cloud metadata.
+          - ipBlock:
+              cidr: 0.0.0.0/0
+              except:
+                - 10.0.0.0/8
+                - 172.16.0.0/12
+                - 192.168.0.0/16
+                - 169.254.0.0/16
+      ## Only needed when `keycloak.install` is false but that Keycloak is running inside the
+      ## the same cluster as the main deployment: the ssh proxy calls the KC public URL, which hairpins back to
+      ## the ingress controller's private pod IP that the rule above blocks. A Keycloak outside
+      ## this cluster needs additional policies.
+      ## The example below allow the ingress controller, for ingress nginx on AKS:
+      # - to:
+      #     - namespaceSelector:
+      #         matchLabels:
+      #           kubernetes.io/metadata.name: app-routing-system
+      #       podSelector:
+      #         matchLabels:
+      #           app: nginx
+      #   ports:
+      #     - port: 443
+      #       protocol: TCP
+      ## SSH proxies of remote clusters (renku-remote chart) running in this same cluster:
+      ## traffic to their LoadBalancer IP goes straight to the pod's private IP.
+      # - to:
+      #     - namespaceSelector: {}
+      #       podSelector:
+      #         matchLabels:
+      #           renku.io/ssh-proxy: remote
+      #   ports:
+      #     - port: ssh
+      #       protocol: TCP
+      ## An external Keycloak, or `sshProxy.keycloak.url`, on a private address needs its
+      ## own egress entry, because the private ranges are excluded above.
   sessions:
     egress:
       # NOTE: These prevent user sessions from accessing other services running in your cluster.
@@ -276,6 +316,11 @@ networkPolicies:
                 - 10.0.0.0/8
                 - 172.16.0.0/12
                 - 192.168.0.0/16
+                # Link-local: blocks the cloud metadata service (169.254.169.254), an endpoint on every
+                # cloud VM that describes the node and can hand out its cloud credentials.
+                # With NodeLocal DNSCache, add a DNS rule for 169.254.20.10/32.
+                # NodeLocal DNSCache runs a DNS cache on each node that pods query instead of kube-dns.
+                - 169.254.0.0/16
       ## Depending on the ingress controller in your cluster you will need an
       ## additional network policy like the one below. The example below is for ingress nginx.
       ## This resolves issues with hairpinning where a session pod is accessing
@@ -1065,7 +1110,7 @@ gateway:
   secretKey:
   image:
     repository: renku/renku-gateway
-    tag: "1.10.7"
+    tag: "1.11.0"
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
@@ -1157,12 +1202,12 @@ dataService:
     existingPriorityClass: ""
   image:
     repository: renku/renku-data-service
-    tag: "0.94.0"
+    tag: "0.96.0"
     pullPolicy: IfNotPresent
   k8sWatcher:
     image:
       repository: renku/data-service-k8s-watcher
-      tag: "0.94.0"
+      tag: "0.96.0"
       pullPolicy: IfNotPresent
     resources: {}
     sentry:
@@ -1173,7 +1218,7 @@ dataService:
   dataTasks:
     image:
       repository: renku/data-service-data-tasks
-      tag: "0.94.0"
+      tag: "0.96.0"
       pullPolicy: IfNotPresent
     resources: {}
     enableResourceRequestTracking: false
@@ -1345,6 +1390,16 @@ sshProxy:
   ##    Someone could be eavesdropping on you right now (man-in-the-middle attack)!
   ##    It is also possible that a host key has just been changed.
   openSshHostKey:
+  keycloak:
+    ## Keycloak URL for the proxy. Empty uses the bundled Keycloak's internal service
+    ## when `keycloak.install` is true, otherwise the public URL.
+    ## Set it only when the cluster cannot reach the public URL, for example
+    ## when it cannot hairpin to its own ingress. Allow egress to it in
+    ## `networkPolicies.sshProxy.egress`.
+    url:
+    ## With an external Keycloak (keycloakx.enabled=false) the init-realm job does
+    ## not run: create the "ssh-proxy" client and its realm role by hand.
+    clientSecret:
   ## The domain where the the SSH server will run.
   domain: ssh.example.local
   sentry:
@@ -1395,7 +1450,7 @@ authz:
 secretsStorage:
   image:
     repository: renku/secrets-storage
-    tag: "0.94.0"
+    tag: "0.96.0"
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
