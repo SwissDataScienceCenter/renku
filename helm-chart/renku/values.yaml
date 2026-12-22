@@ -1164,12 +1164,12 @@ dataService:
     existingPriorityClass: ""
   image:
     repository: renku/renku-data-service
-    tag: "0.94.1"
+    tag: "0.94.2"
     pullPolicy: IfNotPresent
   k8sWatcher:
     image:
       repository: renku/data-service-k8s-watcher
-      tag: "0.94.1"
+      tag: "0.94.2"
       pullPolicy: IfNotPresent
     resources: {}
     sentry:
@@ -1180,7 +1180,7 @@ dataService:
   dataTasks:
     image:
       repository: renku/data-service-data-tasks
-      tag: "0.94.1"
+      tag: "0.94.2"
       pullPolicy: IfNotPresent
     resources: {}
     enableResourceRequestTracking: false
@@ -1402,7 +1402,7 @@ authz:
 secretsStorage:
   image:
     repository: renku/secrets-storage
-    tag: "0.94.1"
+    tag: "0.94.2"
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
