@@ -136,6 +136,13 @@ global:
   anonymousSessions:
     ## Set to true to enable anonymous sessions
     enabled: false
+  ## perUserActiveSessionLimit is used to limit the number of active jobs or sessions each user can have.
+  ## Negative values indicate that there is no limit, zero means that no sessions can be launched.
+  ## Note that applying this limit when anonymous sessions are enabled is not very effective because
+  ## the same user can spawn different anonymous sessions under a different identity very easily.
+  ## This configuration will be removed in the future and replaced with per resource pool
+  ## configurations to limit number of active sessions in the database.
+  perUserActiveSessionLimit: -1
   ## Specify the name of an existing K8s secret or configmap that contains the certificate
   ## if you would like to use a custom CA. The key for the secret
   ## should have the .crt extension otherwise it is ignored. The
