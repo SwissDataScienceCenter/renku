@@ -1,0 +1,80 @@
+# Allow access to kube api server
+# Add --dry-run=server when calling helm template
+# otherwise, kubeapiEndpointSlice will be empty
+{{- define "kubeapiEgress" }}
+{{- $kubeapiEndpointSlice := lookup "discovery.k8s.io/v1" "EndpointSlice" "default" "kubernetes" }}
+{{- $kubeapiService := lookup "v1" "Service" "default" "kubernetes" }}
+    # Allow access to kubernetes service
+    - to:
+        {{- range $kubeapiService.spec.clusterIPs }}
+        - ipBlock:
+            cidr: {{ . }}/32
+        {{- end }}
+      ports:
+        {{- range $kubeapiService.spec.ports }}
+        - protocol: {{ .protocol }}
+          port: {{ .port }}
+        {{- end }}
+    # Allow access to kubernetes service endpoints
+    {{- range $kubeapiEndpointSlice.endpoints }}
+    - to:
+        {{- range .addresses }}
+        - ipBlock:
+            cidr: {{ . }}/32
+        {{- end }}
+      ports:
+        {{- range $kubeapiEndpointSlice.ports }}
+        - protocol: {{ .protocol }}
+          port: {{ .port }}
+        {{- end }}
+    {{- end }}
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-to-apiserver
+  labels:
+    {{- include "netpol.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      renku.io/kubeapi-access: "true"
+  policyTypes:
+    - Egress
+  egress:
+    {{- include "kubeapiEgress" . }}
+{{- if not .Values.global.externalServices.postgresql.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-cnpg-to-apiserver
+  labels:
+    {{- include "netpol.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: {{ include "renku.pgCluster" . }}
+  policyTypes:
+    - Egress
+  egress:
+    {{- include "kubeapiEgress" . }}
+{{- end }}
+{{- if index .Values.global "csi-rclone" "install" }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-csi-rclone-to-apiserver
+  labels:
+    {{- include "netpol.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: csi-controller-rclone
+  policyTypes:
+    - Egress
+  egress:
+    {{- include "kubeapiEgress" . }}
+{{- end }}
