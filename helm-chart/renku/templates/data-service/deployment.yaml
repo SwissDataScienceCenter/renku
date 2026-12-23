@@ -278,7 +278,7 @@ spec:
               value: "{{ template "renku.fullname" . }}-ssh-session-host-key"
             - name: SSH_PROXY_AUTH_KEY_SECRET
               value: "{{ template "renku.fullname" . }}-ssh-proxy-session-auth-key"
-            {{- if ge .Values.global.perUserActiveSessionLimit 0 }}
+            {{- if ge (int .Values.global.perUserActiveSessionLimit) 0 }}
             - name: NB_PER_USER_ACTIVE_SESSION_LIMIT
               value: {{ .Values.global.perUserActiveSessionLimit | quote }}
             {{- end }}
