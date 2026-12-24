@@ -10,11 +10,12 @@ charts:
       - scripts/init-realm
       - scripts/init-db
       - scripts/platform-init
+      - renku-ssh-proxy
     images:
       init-realm:
         contextPath: scripts/init-realm
         dockerfilePath: scripts/init-realm/Dockerfile
-        valuesPath: keycloakx.initRealm.image
+        valuesPath: keycloak.initRealm.image
         paths:
           - scripts/init-realm/Dockerfile
           - scripts/init-realm/requirements.txt
@@ -31,3 +32,9 @@ charts:
         valuesPath: platformInit.image
         paths:
           - scripts/platform-init
+      ssh-proxy:
+        contextPath: .
+        dockerfilePath: ./renku-ssh-proxy/Dockerfile
+        valuesPath: sshProxy.image
+        paths:
+          - renku-ssh-proxy

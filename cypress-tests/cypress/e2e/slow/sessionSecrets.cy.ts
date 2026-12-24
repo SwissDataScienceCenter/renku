@@ -110,9 +110,10 @@ describe("Slow Session Secrets", () => {
 
     // Verify the secret file exists and contains the correct value
     cy.url().then((url) => {
-      executeInSession(url, `cat /secrets/${secretFilename}`).then((output) => {
-        expect(output).to.contain(secretValue);
-      });
+      executeInSession(url, `cat /secrets/${secretFilename}`).should(
+        "contain",
+        secretValue,
+      );
     });
   });
 
@@ -132,6 +133,7 @@ describe("Slow Session Secrets", () => {
       .click();
 
     // Verify the session secrets modal appears
+    cy.getDataCy("prerequisites-wizard").should("be.visible");
     cy.getDataCy("session-secrets-modal").should("be.visible");
 
     // Provide the secret value
@@ -140,6 +142,10 @@ describe("Slow Session Secrets", () => {
       cy.getDataCy("session-secrets-unready-new-value-input").type(secretValue);
       cy.getDataCy("session-secrets-unready-save-button").click();
     });
+    cy.getDataCy("prerequisites-wizard-submit")
+      .should("contain", "Launch session")
+      .should("not.contain", "Skip")
+      .click();
 
     // Verify the session starts
     cy.get("[data-cy=session-status-starting]", {
@@ -154,9 +160,10 @@ describe("Slow Session Secrets", () => {
 
     // Verify the secret file exists and contains the correct value
     cy.url().then((url) => {
-      executeInSession(url, `cat /secrets/${secretFilename}`).then((output) => {
-        expect(output).to.contain(secretValue);
-      });
+      executeInSession(url, `cat /secrets/${secretFilename}`).should(
+        "contain",
+        secretValue,
+      );
     });
   });
 
@@ -223,15 +230,15 @@ describe("Slow Session Secrets", () => {
     // Verify both secret files exist and contain the correct value
     cy.url().then((url) => {
       // Verify first secret file
-      executeInSession(url, `cat /secrets/${secretFilename}`).then((output) => {
-        expect(output).to.contain(secretValue);
-      });
+      executeInSession(url, `cat /secrets/${secretFilename}`).should(
+        "contain",
+        secretValue,
+      );
 
       // Verify second secret file has the same value as the first
-      executeInSession(url, `cat /secrets/${copiedSecretFilename}`).then(
-        (output) => {
-          expect(output).to.contain(secretValue);
-        },
+      executeInSession(url, `cat /secrets/${copiedSecretFilename}`).should(
+        "contain",
+        secretValue,
       );
     });
   });
@@ -251,10 +258,11 @@ describe("Slow Session Secrets", () => {
       .click();
 
     // Verify the session secrets modal appears
-    cy.getDataCy("session-secrets-modal").should("be.visible");
-    cy.getDataCy("session-secrets-modal")
+    cy.getDataCy("prerequisites-wizard").should("be.visible");
+    cy.getDataCy("prerequisites-wizard-step-content")
       .contains("Session secrets")
       .should("be.visible");
+    cy.getDataCy("session-secrets-modal").should("be.visible");
 
     // Verify the missing secret is shown
     cy.getDataCy("session-secrets-unready-item")
@@ -265,7 +273,7 @@ describe("Slow Session Secrets", () => {
       .should("be.visible");
 
     // Click Cancel to abort the launch
-    cy.getDataCy("session-secrets-modal-cancel-button").click();
+    cy.getDataCy("prerequisites-wizard-cancel").click();
 
     // Verify we're back to the project page
     cy.getDataCy("project-name").should("be.visible");

@@ -29,12 +29,15 @@ spec:
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           env:
+            {{- with include "renku.proxy.env" . }}{{ . | nindent 12 }}{{ end }}
             - name: K8S_NAMESPACE
               value: {{ .Release.Namespace }}
             - name: RENKU_FULLNAME
               value: {{ template "renku.fullname" . }}
             - name: PLATFORM_INIT_CONFIG
               value: {{ .Values.global.platformConfig | default (printf "{}") | quote }}
+            - name: SSH_PROXY_ENABLED
+              value: {{ .Values.sshProxy.enabled | quote }}
       serviceAccountName: {{ template "renku.fullname" . }}-platform-init
 ---
 apiVersion: rbac.authorization.k8s.io/v1

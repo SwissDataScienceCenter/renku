@@ -380,10 +380,6 @@ When using `"session_ingress_use_default_cluster_tls_cert": true`,
 _you have to set_ `"session_tls_secret_name": ""` as well, otherwise the API call will fail.
 :::
 
-:::note
-If creating the resource pool fails with a message like `Could not find cluster with id XXXXXX in the list of clusters`. This means that you either got the cluster ID wrong or you need to restart the `data_service`, `k8s_watcher` and `data_tasks` services after you have added a new kubeconfig to the kubeconfigs secret.
-:::
-
 ### Security considerations
 
 Renku sessions are embedded in an iframe. And when you run the session on a remote cluster
@@ -511,6 +507,10 @@ Again, adapt the following example resource pool description as needed:
   "name": "Remote Cluster"
 }
 ```
+
+:::note
+If creating the resource pool fails with a message like `Could not find cluster with id XXXXXX in the list of clusters`. This means that you either got the cluster ID wrong or you need to restart the `data_service`, `k8s_watcher` and `data_tasks` services after you have added a new kubeconfig to the kubeconfigs secret.
+:::
 
 ### Update Keycloak configuration
 

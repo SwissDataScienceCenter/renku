@@ -42,6 +42,7 @@ spec:
               protocol: TCP
             {{- end }}
           env:
+            {{- with include "renku.proxy.env" . }}{{ . | nindent 12 }}{{ end }}
             - name: BASE_URL
               value: {{ (include "renku.baseUrl" .) | quote }}
             - name: GATEWAY_URL
@@ -76,6 +77,8 @@ spec:
               value: {{ .Values.ui.client.privacy.page.termsContent | default "" | quote }}
             - name: PRIVACY_CONTENT
               value: {{ .Values.ui.client.privacy.page.privacyPolicyContent | default "" | quote }}
+            - name: ROBOTS_TXT
+              value: {{ .Values.ui.client.robotsTxt | default "" | quote }}
             - name: PRIVACY_BANNER_CONTENT
               value: {{ .Values.ui.client.privacy.banner.content | default "" | b64enc | quote }}
             - name: PRIVACY_BANNER_LAYOUT
@@ -113,6 +116,10 @@ spec:
               value: {{ .Values.apps.enabled | quote }}
             - name: APP_LOBBY
               value: {{ toJson .Values.apps.appLobby | quote }}
+            - name: ENVIDAT_EXPORTS_ENABLED
+              value: {{ .Values.dataService.dataDeposits.envidat.exportsEnabled | quote }}
+            - name: SSH_ENABLED
+              value: {{ .Values.sshProxy.enabled | quote }}
             - name: METRICS_ENABLED
               value: {{ .Values.ui.client.prometheus.enabled | quote }}
             - name: LEGACY_SUPPORT

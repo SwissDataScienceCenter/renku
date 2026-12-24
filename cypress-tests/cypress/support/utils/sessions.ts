@@ -159,7 +159,7 @@ export function createSessionSecretSlot(
 
 /** Get the Kubernetes namespace for sessions. */
 export function getK8sNamespace(url: string): string {
-  const envNamespace = Cypress.env("RENKU_NAMESPACE");
+  const envNamespace = Cypress.expose("RENKU_NAMESPACE");
   if (envNamespace) {
     return envNamespace;
   }
@@ -187,10 +187,9 @@ export function executeInSession(
 ): Cypress.Chainable<string> {
   const namespace = getK8sNamespace(url);
   const podName = getPodName(url);
-
-  return cy
-    .exec(`kubectl exec --namespace ${namespace} ${podName} -- ${command}`, {
-      timeout: TIMEOUTS.long,
-    })
-    .then((result) => result.stdout.trim());
+  return cy.task(
+    "kubectl",
+    { namespace, podName, command },
+    { timeout: TIMEOUTS.long },
+  );
 }

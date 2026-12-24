@@ -6,10 +6,18 @@ authz:
     repository: harbor.dev.renku.ch/dockerhub_cache/authzed/spicedb
   resources:
     limits:
-      memory: 75Mi
+      memory: 256Mi
     requests:
       cpu: 50m
-      memory: 75Mi
+      memory: 256Mi
+cnpg:
+  extraSpec:
+    enablePDB: false
+    resources:
+      limits:
+        memory: 300Mi
+      requests:
+        memory: 300Mi
 dataService:
   image:
     repository: harbor.dev.renku.ch/dockerhub_cache/renku/renku-data-service
@@ -45,7 +53,7 @@ gateway:
   replicaCount: 1
 global:
   anonymousSessions:
-    enabled: true
+    enabled: false
   certificates:
     image:
       repository: harbor.dev.renku.ch/dockerhub_cache/renku/certificates
@@ -64,15 +72,10 @@ ingress:
 initDb:
   image:
     repository: harbor.dev.renku.ch/dockerhub_cache/renku/init-db
-keycloakx:
+keycloak:
   initRealm:
     image:
       repository: harbor.dev.renku.ch/dockerhub_cache/renku/init-realm
-  resources:
-    requests:
-      memory: 600Mi
-    limits:
-      memory: 600Mi
 platformInit:
   image:
     repository: harbor.dev.renku.ch/dockerhub_cache/renku/platform-init
@@ -150,16 +153,6 @@ notebooks:
       key: renku.io/dedicated
       operator: Equal
       value: user
-postgresql:
-  image:
-    registry: harbor.dev.renku.ch
-    repository: bitnami-mirror/postgresql
-  primary:
-    resources:
-      limits:
-        memory: 300Mi
-      requests:
-        memory: 300Mi
 secretsStorage:
   image:
     repository: harbor.dev.renku.ch/dockerhub_cache/renku/secrets-storage
@@ -179,6 +172,11 @@ solr:
     requests:
       cpu: 50m
       memory: 400Mi
+sshProxy:
+  enabled: true
+  port: 2222
+  domain: <deployment-FQDN>
+  replicaCount: 1
 swagger:
   image:
     repository: harbor.dev.renku.ch/dockerhub_cache/swaggerapi/swagger-ui

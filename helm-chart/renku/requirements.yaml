@@ -1,19 +1,11 @@
 dependencies:
-  - name: postgresql
-    version: "14.2.4"
-    repository: "oci://harbor.renkulab.io/bitnami-mirror"
-    condition: postgresql.enabled
-  - name: keycloakx
-    version: 7.3.1
-    repository: "https://codecentric.github.io/helm-charts"
-    condition: keycloakx.enabled
   - name: valkey
     repository: "https://valkey.io/valkey-helm/"
     version: "1.0.0-rc.1"
     condition: valkey.install
   - name: amalthea-sessions
     repository: "https://swissdatasciencecenter.github.io/helm-charts/"
-    version: "0.31.1"
+    version: "0.33.0"
   - name: csi-rclone
     repository: "https://swissdatasciencecenter.github.io/helm-charts/"
     version: "0.7.2"

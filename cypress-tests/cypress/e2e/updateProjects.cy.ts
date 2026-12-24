@@ -2,7 +2,7 @@ import { TIMEOUTS } from "../../config";
 import { validateLogin, getRandomString } from "../support/commands/general";
 import { generatorProjectName } from "../support/commands/projects";
 
-const username = Cypress.env("TEST_USERNAME");
+const username = Cypress.expose("TEST_USERNAME");
 
 const projects = {
   shouldFork: true,

@@ -86,6 +86,64 @@ policy only admits the renku gateway and the valkey chart pods, so allow your Pr
 ``networkPolicies.allowAllIngressFromNamespaces`` or
 ``networkPolicies.allowAllIngressFromPods``, as you would for any other component.
 
+Upgrading to 2.25.0
+*******************
+In this version, Renku retires the bundled Keycloak that came with the Renku Helm chart.
+Going forward, if requested, Renku can deploy the Keycloak custom resource (CR) via the `Keycloak Operator
+<https://www.keycloak.org/operator/installation>`_. 
+The Keycloak operator is **not** part of this chart, if you want to use this option install it before upgrading.
+Alternatively, you can install Keycloak yourself whichever way you want. However in both cases the Keycloak
+version you will deploy has to be the same or newer than what you are currently using in Renku.
+
+Removed legacy bitnami ``postgresql`` subchart. The chart refuses to render with the
+``postgresql`` section in the values.
+
+**Migrate the data before upgrading to this version.** Follow the
+`2.23.0 instructions <#upgrading-to-2-23-0>`_, verify the new database, and only then upgrade.
+
+Upgrading removes the old StatefulSet, Service and the ``<release>-postgresql`` secret. The PVC holding the legacy postgresql is untouched. The cleanup is left responsibility of the administrators.
+
+Upgrading to 2.23.0
+*************************
+This version deprecates bitnami ``postgresql`` (version ``14.2.4``).
+The proposed migration path is with `CloudNativePG <https://cloudnative-pg.io/>`_,
+but any external postgres can be used.
+
+CloudNativePG is an operator, and it is **not** a dependency of this chart.
+It is install once for the whole cluster, before upgrading:
+
+.. code-block:: console
+
+    $ helm repo add cnpg https://cloudnative-pg.github.io/charts
+    $ helm repo update
+    $ helm upgrade --install cnpg --namespace cnpg-system --create-namespace cnpg/cloudnative-pg
+
+A new ``cnpg`` section creates a ``Cluster`` named ``<release>-pg`` in the release namespace, and the services
+connect to its read-write service, ``<release>-pg-rw``, instead of ``<release>-postgresql``.
+
+The ``postgresql`` section stays, but only as a migration source: renku never connects to it again.
+Keep ``postgresql.enabled: true`` for as long as you need the old data reachable, so that nothing is
+deleted while you move it. It is removed entirely in the next version, so migrate migrate any services
+that use it before proceeding.
+
+Data migration
++++++++++++++++
+
+There are two ways of migrating the data from the old bitnami instance+volume to the new CNPG Cluster.
+Both need the old instance still running.
+
+**Automatic.** Set ``cnpg.autoMigration: true`` alongside ``postgresql.enabled: true``. The new
+Cluster will import every database and role from the old instance on creation, before any renku
+service can connect.
+
+**By hand.** Leave ``cnpg.autoMigration: false`` and follow
+``utils/postgres_migrations/bitnami-to-cnpg.md``, which dumps the databases from the old instance and
+restores them into the new one. Use this when the Cluster already exists, or for non-cnpg databases.
+
+Either way, keep the old volume until you have verified the new database. Once you are satisfied, set
+``postgresql.enabled: false`` and delete the section. This has to be done before upgrading any
+further: later versions do not deploy the old instance at all.
+
 Upgrading to 0.27.0
 *******************
 This version contains an upgrade to the ``keycloak`` Helm chart dependency from version ``15.0.2`` to ``20.0.1``.
