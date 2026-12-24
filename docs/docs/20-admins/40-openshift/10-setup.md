@@ -612,7 +612,7 @@ start properly.
 Here follows a full configuration based on the minimal deployment values file.
 
 Beside Renku specific elements, customization of child charts are also required.
-Here we can see the changes to be applied to make Redis and Solr start
+Here we can see the changes to be applied to make Valkey and Solr start
 properly.
 
 PostgreSQL can be deployed by the CloudNativePG operator, you can deploy it yourself or use a managed PostgreSQL service. Note that If you decide to deploy PostgerSQL yourself we strongly recommend using the operator.
@@ -737,11 +737,6 @@ global:
   renku:
     domain: renku.apps.my-openshift.ch
   useHTTPS: true
-  redis:
-    port: 6379
-    host: renku-redis-master
-    sentinel:
-      enabled: false
 ingress:
   className: openshift-default
   enabled: true
@@ -758,26 +753,6 @@ notebooks:
     host: renku.apps.my-openshift.ch
     tlsSecret: renku-renku-ch-tls
     ingressClassName: openshift-default
-redis:
-  architecture: standalone
-  master:
-    persistence:
-      enabled: false
-  metrics:
-    # Use the bitnami metrics image from the Renkulab Harbor registry
-    image:
-      registry: harbor.renkulab.io
-      repository: bitnami-mirror/redis-exporter
-  sentinel:
-    enabled: false
-    # Use Bitnami's Redis Sentinel image from Renkulab Harbor registry
-    image:
-      registry: harbor.renkulab.io
-      repository: bitnami-mirror/redis-sentinel
-  # Use Bitnami's Redis image from Renkulab Harbor registry
-  image:
-    registry: harbor.renkulab.io
-    repository: bitnami-mirror/redis
 secretsStorage:
   resources:
     limits:
@@ -821,4 +796,32 @@ ui:
         memory: 75Mi
       requests:
         memory: 75Mi
+valkey:
+  # A single valkey pod, without sentinel nor session persistence + volume in
+  # throwaway deployments.
+  replica:
+    enabled: false
+  sentinel:
+    enabled: false
+  haproxy:
+    enabled: false
+  persistence:
+    enabled: false
+    size: ""
+  extraConfig: |-
+    save ""
+  # added
+  # The valkey chart hardcodes UID/GID 1000, which restricted-v2 rejects. The
+  # bitnami charts drop those themselves, through
+  # global.compatibility.openshift.adaptSecurityContext=auto; the valkey chart has
+  # no equivalent. The nulls have to be explicit, helm merges values maps.
+  # With sentinel, the sentinel pods share these, and the same applies to
+  # haproxy.podSecurityContext (UID/GID 99).
+  podSecurityContext:
+    fsGroup: null
+    runAsGroup: null
+    runAsUser: null
+  securityContext:
+    runAsUser: null
+  # end added
 ```

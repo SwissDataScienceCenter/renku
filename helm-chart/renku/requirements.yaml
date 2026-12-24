@@ -1,8 +1,8 @@
 dependencies:
-  - name: redis
-    repository: "oci://harbor.renkulab.io/bitnami-mirror"
-    version: 20.3.0
-    condition: redis.install
+  - name: valkey
+    repository: "https://valkey.io/valkey-helm/"
+    version: "1.1.1"
+    condition: valkey.install
   - name: amalthea-sessions
     repository: "https://swissdatasciencecenter.github.io/helm-charts/"
     version: "0.33.0"

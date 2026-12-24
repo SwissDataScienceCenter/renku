@@ -60,11 +60,6 @@ global:
   renku:
     domain: <deployment-FQDN>
   useHTTPS: true
-  redis:
-    port: 6379
-    host: renku-redis-master
-    sentinel:
-      enabled: false
 ingress:
   enabled: true
   className: webapprouting.kubernetes.azure.com
@@ -158,23 +153,6 @@ notebooks:
       key: renku.io/dedicated
       operator: Equal
       value: user
-redis:
-  architecture: standalone
-  image:
-    registry: harbor.dev.renku.ch
-    repository: bitnami-mirror/redis
-  master:
-    persistence:
-      enabled: false
-  metrics:
-    image:
-      registry: harbor.dev.renku.ch
-      repository: bitnami-mirror/redis-exporter
-  sentinel:
-    enabled: false
-    image:
-      registry: harbor.dev.renku.ch
-      repository: bitnami-mirror/redis-sentinel
 secretsStorage:
   image:
     repository: harbor.dev.renku.ch/dockerhub_cache/renku/secrets-storage
@@ -220,3 +198,18 @@ ui:
         memory: 75Mi
       requests:
         memory: 75Mi
+valkey:
+  replica:
+    enabled: false
+  # PodDisruptionBudget would block node drains
+  podDisruptionBudget:
+    enabled: false
+  sentinel:
+    enabled: false
+  haproxy:
+    enabled: false
+  persistence:
+    enabled: false
+    size: ""
+  extraConfig: |-
+    save ""

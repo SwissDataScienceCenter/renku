@@ -66,10 +66,7 @@ Must be rendered with the renku chart's root context.
   (printf "%s-r" (include "renku.pgCluster" .))
   (include "solr.fullname" .)
   (printf "%s-headless" (include "solr.fullname" .))
-  .Values.global.redis.host
-  .Values.redis.fullnameOverride
-  (printf "%s-headless" .Values.redis.fullnameOverride)
-  (printf "%s-metrics" .Values.redis.fullnameOverride)
+  (include "renku.valkeyHost" .)
 -}}
 {{- $hosts | compact | uniq | toJson -}}
 {{- end -}}
