@@ -8,6 +8,7 @@ metadata:
     release: {{ .Release.Name }}
     chart: {{ template "renku.chart" . }}
 spec:
+  ttlSecondsAfterFinished: {{ .Values.initialisationJobs.ttlSecondsAfterFinished }}
   template:
     metadata:
       name: {{ .Release.Name }}-init-postgres-authz
