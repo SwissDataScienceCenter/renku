@@ -201,6 +201,9 @@ ui:
 valkey:
   replica:
     enabled: false
+  # PodDisruptionBudget would block node drains
+  podDisruptionBudget:
+    enabled: false
   sentinel:
     enabled: false
   haproxy:
