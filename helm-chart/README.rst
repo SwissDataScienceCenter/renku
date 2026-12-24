@@ -58,7 +58,7 @@ For upgrades that require some steps other than modifying the values files to be
 Upgrading to Renku x.yy.0
 *************************
 This version replaces the ``redis`` bitnami helm chart dependency (version ``20.3.0``)
-with the official `valkey chart <https://valkey.io/valkey-helm/>`_ (version ``1.0.0-rc.1``).
+with the official `valkey chart <https://valkey.io/valkey-helm/>`_ (version ``1.1.1``).
 
 As with redis, three valkey pods replicate the data and three Sentinel pods promote a
 replica when the master goes down. The valkey Sentinel only admits its own ``sentinel``
