@@ -94,7 +94,7 @@ jobs:
       extra-values: ${{ steps.deploy-comment.outputs.extra-values }}
     steps:
       - id: deploy-comment
-        uses: SwissDataScienceCenter/renku-actions/check-pr-description@v1.23.1
+        uses: SwissDataScienceCenter/renku-actions/check-pr-description@v1.25.2
         with:
           pr_ref: ${{ github.event.number }}
 
@@ -149,7 +149,7 @@ jobs:
 
       - name: renku build and deploy
         if: needs.check-deploy.outputs.deploy == 'true'
-        uses: SwissDataScienceCenter/renku-actions/deploy-renku@v1.23.1
+        uses: SwissDataScienceCenter/renku-actions/deploy-renku@v1.25.2
         env:
           DOCKER_PASSWORD: ${{ secrets.RENKU_DOCKER_PASSWORD }}
           DOCKER_USERNAME: ${{ secrets.RENKU_DOCKER_USERNAME }}
@@ -191,7 +191,7 @@ jobs:
             sessions,
           ]
     steps:
-      - uses: SwissDataScienceCenter/renku-actions/test-renku-cypress@v1.23.1
+      - uses: SwissDataScienceCenter/renku-actions/test-renku-cypress@v1.25.2
         if: github.event.action != 'closed' && needs.check-deploy.outputs.deploy == 'true' && needs.check-deploy.outputs.test-enabled == 'true'
         with:
           e2e-folder: cypress/e2e/v2/
@@ -243,7 +243,7 @@ jobs:
         run: kubectl get pods -A
 
       - name: Run Cypress slow tests
-        uses: SwissDataScienceCenter/renku-actions/test-renku-cypress@v1.23.1
+        uses: SwissDataScienceCenter/renku-actions/test-renku-cypress@v1.25.2
         with:
           e2e-folder: cypress/e2e/slow/
           e2e-target: ${{ matrix.tests }}
@@ -322,7 +322,7 @@ jobs:
 
       # Cleanup Azure deployments
       - name: renku teardown
-        uses: SwissDataScienceCenter/renku-actions/cleanup-renku-ci-deployments@v1.23.1
+        uses: SwissDataScienceCenter/renku-actions/cleanup-renku-ci-deployments@v1.25.2
         env:
           HELM_RELEASE_REGEX: "^ci-renku-${{ github.event.number }}$"
           KUBECONFIG: "${{ github.workspace }}/renkubot-kube.config"
